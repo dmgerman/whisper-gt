@@ -85,6 +85,33 @@
                      "--form" "language=ja"
                      "http://127.0.0.1:8080/inference")))))
 
+(ert-deftest whisper-gt-test-curl-arguments-with-format-and-fields ()
+  (let ((whisper-gt-transcriber-url "http://127.0.0.1:8080/inference"))
+    (should (equal (whisper-gt--curl-arguments "/tmp/a.wav" nil nil "verbose_json"
+                                               '(("vad" . "true")))
+                   '("--silent" "--show-error" "--fail-with-body"
+                     "--form" "file=@/tmp/a.wav"
+                     "--form" "response_format=verbose_json"
+                     "--form" "translate=false"
+                     "--form" "vad=true"
+                     "http://127.0.0.1:8080/inference")))))
+
+(ert-deftest whisper-gt-test-segments-parse ()
+  (should (equal (whisper-gt--segments-parse
+                  "{\"text\": \" a b\", \"segments\": [{\"id\": 0, \"start\": 0.07, \"end\": 3.1, \"text\": \" Alpha 1,\", \"words\": []}, {\"id\": 1, \"start\": 3.1, \"end\": 3.2, \"text\": \"  \"}, {\"id\": 2, \"start\": 3.2, \"end\": 9.49, \"text\": \" Bravo 2.\"}]}")
+                 '((:start 0.07 :end 3.1 :text "Alpha 1,")
+                   (:start 3.2 :end 9.49 :text "Bravo 2."))))
+  (should (null (whisper-gt--segments-parse "{\"segments\": []}"))))
+
+(ert-deftest whisper-gt-test-segments-result ()
+  (should (equal (whisper-gt--segments-result 0 "{\"segments\": [{\"start\": 0, \"end\": 1, \"text\": \" x\"}]}")
+                 '(((:start 0 :end 1 :text "x")) . nil)))
+  (should (equal (whisper-gt--segments-result 0 "") '(nil . nil)))
+  (should (string-prefix-p "the transcription server's answer is not JSON"
+                           (cdr (whisper-gt--segments-result 0 "not json"))))
+  (should (string-prefix-p "the transcription server reported"
+                           (cdr (whisper-gt--segments-result 0 "{\"error\": \"x\"}")))))
+
 (ert-deftest whisper-gt-test-transcription-result ()
   (let ((whisper-gt-transcriber-url "http://127.0.0.1:8080/inference"))
     (should (equal (whisper-gt--transcription-result 0 "  Hello there.\n")
@@ -101,9 +128,9 @@
                                    0 "{\"error\": \"failed to read audio\"}"))))))
 
 (ert-deftest whisper-gt-test-clean-text ()
-  "Leading spaces after line feeds go; the line feeds stay."
+  "Leading spaces after line feeds go; the line feeds, empty lines too, stay."
   (should (equal (whisper-gt-clean-text " Alpha 1\n Bravo 2\n\n \t Charlie 3\n")
-                 "Alpha 1\nBravo 2\nCharlie 3"))
+                 "Alpha 1\nBravo 2\n\nCharlie 3"))
   (should (equal (whisper-gt-clean-text "  One line. ") "One line."))
   (should (equal (whisper-gt-clean-text "Inner  spaces stay.") "Inner  spaces stay.")))
 
@@ -133,6 +160,66 @@
           (should (null (car result)))
           (should (string-match-p "does not answer" (cadr result))))
       (delete-file file))))
+
+;;;; Layout (cases from the hs_whisper-gt Spoon's tests/js)
+
+(defun whisper-gt-test--seg (start end text)
+  "Return a segment from START to END with TEXT."
+  (list :start start :end end :text text))
+
+(ert-deftest whisper-gt-test-paragraphs-format ()
+  (dolist (case
+           `(("two sentences in two segments"
+              (,(whisper-gt-test--seg 1.28 3.22 "And then I want to have a second chunk.")
+               ,(whisper-gt-test--seg 3.22 10.05 "But it would be nice to see what I'm saying."))
+              "And then I want to have a second chunk.\nBut it would be nice to see what I'm saying.")
+             ("a sentence across segments, then a pause"
+              (,(whisper-gt-test--seg 0 2 "It was a long") ,(whisper-gt-test--seg 2 4 "day. We went home.")
+               ,(whisper-gt-test--seg 6.5 8 "Next morning, rain."))
+              "It was a long day.\nWe went home.\n\nNext morning, rain.")
+             ("a pause just short of the setting"
+              (,(whisper-gt-test--seg 0 2 "One.") ,(whisper-gt-test--seg 3.9 5 "Two."))
+              "One.\nTwo.")
+             ("an unfinished sentence ends with its paragraph"
+              (,(whisper-gt-test--seg 0 2 "It costs 3.5 dollars. Really")
+               ,(whisper-gt-test--seg 2.5 3 "cheap") ,(whisper-gt-test--seg 6 7 "Yes."))
+              "It costs 3.5 dollars.\nReally cheap\n\nYes.")
+             ("quotes, and a lowercase word after an exclamation"
+              (,(whisper-gt-test--seg 0 2 "He said \"stop!\" and left. Why?")
+               ,(whisper-gt-test--seg 2 3 "Nobody knows..."))
+              "He said \"stop!\" and left.\nWhy?\nNobody knows...")
+             ("an abbreviation before a lowercase word"
+              (,(whisper-gt-test--seg 0 2 "Bring fruit, e.g. apples. Then go."))
+              "Bring fruit, e.g. apples.\nThen go.")
+             ("Japanese, joined without spaces"
+              (,(whisper-gt-test--seg 0 2 "今日は晴れです。明日は") ,(whisper-gt-test--seg 2 3 "雨でしょう。")
+               ,(whisper-gt-test--seg 6 7 "はい。"))
+              "今日は晴れです。\n明日は雨でしょう。\n\nはい。")
+             ("nothing" () "")))
+    (ert-info ((car case))
+      (should (equal (whisper-gt-paragraphs-format (nth 1 case) 2.0) (nth 2 case))))))
+
+(ert-deftest whisper-gt-test-paragraphs-format-ignores-case-fold-search ()
+  "A capital after a full stop starts a sentence even with case folding on."
+  (let ((case-fold-search t))
+    (should (equal (whisper-gt-paragraphs-format
+                    (list (whisper-gt-test--seg 0 1 "One. Two.")) 2.0)
+                   "One.\nTwo."))))
+
+(ert-deftest whisper-gt-test-time-format ()
+  (should (equal (whisper-gt--time-format 0) "00:00"))
+  (should (equal (whisper-gt--time-format 71.9) "01:11"))
+  (should (equal (whisper-gt--time-format 3599.5) "59:59"))
+  (should (equal (whisper-gt--time-format 3735) "1:02:15"))
+  (should (equal (whisper-gt--time-format -2) "00:00")))
+
+(ert-deftest whisper-gt-test-timestamped-format ()
+  (should (equal (whisper-gt-timestamped-format
+                  (list (whisper-gt-test--seg 0.07 4.0 "The first thing.")
+                        (whisper-gt-test--seg 6.0 10.2 "The second."))
+                  2.0)
+                 "[C 00:02 00:12]\n[00:02 00:06] The first thing.\n[00:08 00:12] The second."))
+  (should (equal (whisper-gt-timestamped-format nil 5.0) "")))
 
 ;;;; Dictation
 
@@ -165,20 +252,22 @@ calls its callback."
                ((symbol-function 'whisper-gt-recording-start) #'ignore)
                ((symbol-function 'whisper-gt-recording-stop)
                 (lambda () (setq stops (1+ stops))))
-               ((symbol-function 'whisper-gt-transcribe-file)
+               ((symbol-function 'whisper-gt-transcribe-segments)
                 (lambda (file callback &rest _)
                   (push (cons file callback) callbacks)
                   nil)))
        ,@body)))
 
-(defun whisper-gt-test--chunk (file speech)
-  "Send a chunk_ready event for FILE, with SPEECH, to the hook."
+(defun whisper-gt-test--chunk (file speech &optional offset)
+  "Send a chunk_ready event for FILE, with SPEECH and OFFSET, to the hook."
   (run-hook-with-args 'whisper-gt-event-functions
-                      (list :type "chunk_ready" :audio_file file :speech speech)))
+                      (list :type "chunk_ready" :audio_file file :speech speech
+                            :offset offset)))
 
 (defun whisper-gt-test--answer (callbacks file text)
-  "Answer the transcription of FILE in CALLBACKS with TEXT."
-  (funcall (cdr (assoc file callbacks)) text nil))
+  "Answer the transcription of FILE in CALLBACKS with one segment, TEXT."
+  (funcall (cdr (assoc file callbacks))
+           (list (list :start 0.0 :end 1.0 :text text)) nil))
 
 (ert-deftest whisper-gt-test-dictation-inserts-in-order-where-invoked ()
   "Out-of-order results land in chunk order, at the original point.
@@ -203,7 +292,7 @@ and another buffer became current."
         (with-temp-buffer
           (whisper-gt-test--answer callbacks "/c1.wav" "one"))
         (should (equal (with-current-buffer target (buffer-string))
-                       "XAone twoB"))
+                       "XAone\n\ntwoB"))
         (run-hook-with-args 'whisper-gt-event-functions
                             '(:type "recording_stopped"))
         (should (null whisper-gt--dictation))
@@ -237,12 +326,12 @@ That holds even when point was moved and text typed before it."
       (goto-char (point-min))
       (insert "X")
       (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
-      (should (equal (buffer-string) "XAone twoB"))
-      (should (= (point) 10))
+      (should (equal (buffer-string) "XAone\n\ntwoB"))
+      (should (= (point) 11))
       (should (= (mark) 3))
       (should mark-active)
       (should (equal (buffer-substring (region-beginning) (region-end))
-                     "one two")))))
+                     "one\n\ntwo")))))
 
 (ert-deftest whisper-gt-test-dictation-abort-leaves-the-region-alone ()
   (whisper-gt-test-with-servers
@@ -275,6 +364,45 @@ That holds even when point was moved and text typed before it."
                          "Whisper: recording stopped; transcribing 1 chunk..."))
           (whisper-gt-test--answer callbacks "/c2.wav" "two")
           (should (equal (car messages) "Whisper: dictation done")))))))
+
+(ert-deftest whisper-gt-test-dictation-asks-to-drop-silence ()
+  (whisper-gt-test-with-servers
+    (let ((sent :none))
+      (cl-letf (((symbol-function 'whisper-gt-recording-start)
+                 (lambda (&optional settings) (setq sent settings))))
+        (with-temp-buffer
+          (let ((whisper-gt-drop-silence t))
+            (whisper-gt-transcribe)
+            (should (equal sent '((drop_silence . t))))
+            (whisper-gt-transcribe-abort))
+          (let ((whisper-gt-drop-silence nil))
+            (whisper-gt-transcribe)
+            (should (null sent))
+            (whisper-gt-transcribe-abort)))))))
+
+(ert-deftest whisper-gt-test-dictation-timestamped ()
+  "Each chunk is written with times counted from the start of the recording."
+  (whisper-gt-test-with-servers
+    (with-temp-buffer
+      (whisper-gt-transcribe-timestamped)
+      (whisper-gt-test--chunk "/c1.wav" t 10.0)
+      (whisper-gt-test--chunk "/c2.wav" t 75.0)
+      (funcall (cdr (assoc "/c1.wav" callbacks))
+               (list (whisper-gt-test--seg 0.5 2.5 "One.")) nil)
+      (funcall (cdr (assoc "/c2.wav" callbacks))
+               (list (whisper-gt-test--seg 1.0 3.0 "Two.")
+                     (whisper-gt-test--seg 3.0 4.0 "Three.")) nil)
+      (should (equal (buffer-string)
+                     "[C 00:10 00:12]\n[00:10 00:12] One.\n\n[C 01:16 01:19]\n[01:16 01:18] Two.\n[01:18 01:19] Three.")))))
+
+(ert-deftest whisper-gt-test-dictation-timestamped-needs-an-offset ()
+  "A chunk without an offset is reported, and adds no text."
+  (whisper-gt-test-with-servers
+    (with-temp-buffer
+      (whisper-gt-transcribe-timestamped)
+      (whisper-gt-test--chunk "/c1.wav" t nil)
+      (should (null callbacks))
+      (should (equal (buffer-string) "")))))
 
 (ert-deftest whisper-gt-test-dictation-toggle-stops ()
   (whisper-gt-test-with-servers

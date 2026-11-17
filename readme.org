@@ -14,8 +14,26 @@ Emacs connects to both directly; Hammerspoon does not need to be
 running.  Both servers must already be running: whisper-gt does not
 start or stop them.
 
-The package is at an early stage: it has the client functions, but not
-yet a command that records, transcribes and inserts the text.
+
+* Dictation
+
+- =M-x whisper-gt-transcribe= :: start a dictation at point; run it again
+  to stop.  The text is written one sentence to a line; a pause of at
+  least =whisper-gt-paragraph-pause= seconds, or the end of a stretch of
+  speech, starts a new paragraph.  It is inserted where the dictation
+  started, even if you move point or switch buffers, and at the end it
+  is the active region with point at its end.
+- =M-x whisper-gt-transcribe-timestamped= :: the same, but each stretch
+  of speech is written as =[C START END]= followed by =[START END] TEXT=
+  for each segment, with times from the start of the recording (=mm:ss=,
+  =h:mm:ss= from an hour on).
+- =M-x whisper-gt-transcribe-abort= :: abandon the dictation.
+
+Each chunk is transcribed in its own process, so Emacs does not wait.
+By default the recording server is asked to drop long pauses
+(=drop_silence=), so each stretch of speech is a chunk with its offset,
+and the transcription server is asked for segments with times
+(=verbose_json=) and to use its VAD model (=vad=true=).
 
 * Configuration
 
@@ -23,9 +41,20 @@ yet a command that records, transcribes and inserts the text.
 |--------------------------------+------------------------------------|
 | =whisper-gt-recorder-url=      | =ws://127.0.0.1:12341=             |
 | =whisper-gt-transcriber-url=   | =http://127.0.0.1:8080/inference=  |
+| =whisper-gt-server-vad=        | =t= (set to =nil= for a server without a VAD model) |
+| =whisper-gt-drop-silence=      | =t=                                |
+| =whisper-gt-paragraph-pause=   | 2.0 seconds                        |
+| =whisper-gt-chunk-separator=   | an empty line                      |
+| =whisper-gt-cleanup-function=  | =whisper-gt-clean-text=            |
 | =whisper-gt-connect-timeout=   | 5 seconds                          |
 | =whisper-gt-curl-program=      | =curl=                             |
 | =whisper-gt-event-functions=   | =(whisper-gt-event-log)=           |
+
+A server without a VAD model answers =vad=true= with an error, so set
+=whisper-gt-server-vad= to =nil= for one.  A whisper.cpp server with a
+VAD model, freshly started, has been seen to crash when its first
+request asks for the VAD on audio without speech; whisper-gt does not
+start the server, so warm it up first.
 
 * Functions
 
@@ -36,9 +65,13 @@ yet a command that records, transcribes and inserts the text.
   =whisper-gt-status-request= :: send the server's commands.  Every
   event the server sends is passed to the functions in
   =whisper-gt-event-functions=, as a plist such as
-  =(:type "chunk_ready" :audio_file "/tmp/..." :speech t)=.
+  =(:type "chunk_ready" :audio_file "/tmp/..." :speech t :offset 2.0)=.
 - =whisper-gt-transcribe-file= :: send one audio file to the
-  transcription server and call back with the text.
+  transcription server and call back with its text.
+- =whisper-gt-transcribe-segments= :: the same, calling back with its
+  segments, each =(:start SECONDS :end SECONDS :text TEXT)=.
+- =whisper-gt-paragraphs-format=, =whisper-gt-timestamped-format= :: the
+  two layouts of a chunk's segments.
 
 * Development
 

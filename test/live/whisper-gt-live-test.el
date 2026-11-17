@@ -132,8 +132,9 @@ silence_threshold 0.5: a cut needs about 1.5 s of pause."
 (defconst whisper-gt-live--transcriber (getenv "WHISPER_GT_TRANSCRIBER_URL")
   "The whisper.cpp /inference address for the dictation test, or nil.")
 
-(defun whisper-gt-live--dictate (settings)
+(defun whisper-gt-live--dictate (settings &optional command)
   "Dictate the four-phrase fixture with segment SETTINGS; return the buffer text.
+COMMAND is the dictation command, `whisper-gt-transcribe' by default.
 Also check that the inserted text is the active region, point at its end."
   (let* ((directory (make-temp-file "whisper-gt-live" t))
          (fixture (whisper-gt-live--fixture directory 2 whisper-gt-live--phrases))
@@ -149,8 +150,8 @@ Also check that the inserted text is the active region, point at its end."
           ;; Until the segment settings are options (emacs-0a8.4), send
           ;; them by wrapping the start command.
           (cl-letf (((symbol-function 'whisper-gt-recording-start)
-                     (lambda (&optional _settings) (funcall start settings))))
-            (whisper-gt-transcribe))
+                     (lambda (&optional sent) (funcall start (append settings sent)))))
+            (funcall (or command #'whisper-gt-transcribe)))
           ;; The end of the test file ends the recording, as stopping it
           ;; would, so the dictation finishes by itself.
           (with-timeout ((+ (cdr fixture) 60)
@@ -185,6 +186,26 @@ The lines stay, without the space whisper.cpp puts at their start."
   (skip-unless (and (whisper-gt-live--enabled-p) whisper-gt-live--transcriber))
   (whisper-gt-live--check-phrases
    (whisper-gt-live--dictate '((silence_threshold . 20.0) (min_chunk_duration . 0.5)))))
+
+(ert-deftest whisper-gt-live-test-timestamped-dictation ()
+  "A timestamped dictation writes one [C ...] heading per stretch of speech.
+With drop_silence and silence_threshold 0.5, each of the four phrases is a
+chunk; its times count from the start of the recording, so they increase."
+  (skip-unless (and (whisper-gt-live--enabled-p) whisper-gt-live--transcriber))
+  (let* ((text (whisper-gt-live--dictate '((silence_threshold . 0.5))
+                                         #'whisper-gt-transcribe-timestamped))
+         (headings (let ((case-fold-search nil) (found '()) (start 0))
+                     (while (string-match "^\\[C \\([0-9][0-9]\\):\\([0-9][0-9]\\) [0-9:]+\\]$"
+                                          text start)
+                       (push (+ (* 60 (string-to-number (match-string 1 text)))
+                                (string-to-number (match-string 2 text)))
+                             found)
+                       (setq start (match-end 0)))
+                     (nreverse found))))
+    (should (= (length headings) 4))
+    (should (equal headings (sort (copy-sequence headings) #'<)))
+    (should (string-match-p "^\\[[0-9:]+ [0-9:]+\\] Alpha" text))
+    (should (string-match-p "^\\[[0-9:]+ [0-9:]+\\] Delta" text))))
 
 (provide 'whisper-gt-live-test)
 

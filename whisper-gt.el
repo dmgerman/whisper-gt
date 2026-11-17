@@ -200,15 +200,19 @@ complete_file and recording_stopped."
 
 ;;;; Transcription server
 
-(defun whisper-gt--curl-arguments (file language translate)
+(defun whisper-gt--curl-arguments (file language translate &optional format fields)
   "Return the curl arguments that send FILE to the transcription server.
 LANGUAGE is a language code such as \"ja\", \"auto\", or nil for the
-server's default; TRANSLATE non-nil asks for English."
+server's default; TRANSLATE non-nil asks for English.  FORMAT is the
+response_format, \"text\" by default.  FIELDS is an alist of further
+form fields, (NAME . VALUE) with strings."
   (append (list "--silent" "--show-error" "--fail-with-body"
                 "--form" (concat "file=@" file)
-                "--form" "response_format=text"
+                "--form" (concat "response_format=" (or format "text"))
                 "--form" (concat "translate=" (if translate "true" "false")))
           (and language (list "--form" (concat "language=" language)))
+          (mapcan (lambda (field) (list "--form" (concat (car field) "=" (cdr field))))
+                  fields)
           (list whisper-gt-transcriber-url)))
 
 (defun whisper-gt--transcription-result (status output)
@@ -248,10 +252,189 @@ wait for the answer."
            (kill-buffer buffer)
            (funcall callback (car result) (cdr result))))))))
 
+(defcustom whisper-gt-server-vad t
+  "Non-nil when the transcription server has a VAD model.
+Then each request asks for it (vad=true): the server removes the
+silence before transcribing, and the segment times leave it out.  A
+server without a VAD model answers such a request with an error, so
+set this to nil for one."
+  :type 'boolean
+  :group 'whisper-gt)
+
+(defun whisper-gt--segments-parse (json)
+  "Return the segments of JSON, a verbose_json answer, as plists.
+Each is (:start SECONDS :end SECONDS :text TEXT), the text trimmed;
+segments without text are left out."
+  (let ((answer (json-parse-string json :object-type 'plist :array-type 'list
+                                   :null-object nil :false-object nil)))
+    (seq-remove
+     (lambda (segment) (string-empty-p (plist-get segment :text)))
+     (mapcar (lambda (segment)
+               (list :start (plist-get segment :start)
+                     :end (plist-get segment :end)
+                     :text (string-trim (or (plist-get segment :text) ""))))
+             (plist-get answer :segments)))))
+
+(defun whisper-gt--segments-result (status output)
+  "Return (SEGMENTS . nil) or (nil . ERROR) for curl's exit STATUS and OUTPUT."
+  (let ((result (whisper-gt--transcription-result status output)))
+    (cond
+     ((cdr result) result)
+     ((string-empty-p (car result)) (cons nil nil))
+     (t (condition-case err
+            (cons (whisper-gt--segments-parse (car result)) nil)
+          (json-error
+           (cons nil (format "the transcription server's answer is not JSON: %s"
+                             (error-message-string err)))))))))
+
+(defun whisper-gt-transcribe-segments (file callback &optional language translate)
+  "Send the audio FILE to the transcription server for its segments.
+Return the process.  When the server has answered, call CALLBACK with
+two arguments: the segments, as `whisper-gt--segments-parse' returns
+them (nil when nothing was said), and nil; or nil and a message saying
+what went wrong.  LANGUAGE and TRANSLATE are as in
+`whisper-gt--curl-arguments'.  The request asks for the VAD when
+`whisper-gt-server-vad' is non-nil.  Emacs does not wait."
+  (unless (file-readable-p file)
+    (user-error "Whisper: cannot read the audio file %s" file))
+  (let ((buffer (generate-new-buffer " *whisper-gt transcribe*")))
+    (make-process
+     :name "whisper-gt-transcribe"
+     :buffer buffer
+     :command (cons whisper-gt-curl-program
+                    (whisper-gt--curl-arguments
+                     file language translate "verbose_json"
+                     (and whisper-gt-server-vad '(("vad" . "true")))))
+     :connection-type 'pipe
+     :noquery t
+     :sentinel
+     (lambda (process _event)
+       (unless (process-live-p process)
+         (let ((result (whisper-gt--segments-result
+                        (process-exit-status process)
+                        (with-current-buffer buffer (buffer-string)))))
+           (kill-buffer buffer)
+           (funcall callback (car result) (cdr result))))))))
+
+;;;; Layout of the text
+
+(defconst whisper-gt--sentence-end-cjk "。？！"
+  "Characters that end a sentence wherever they appear.")
+
+(defconst whisper-gt--sentence-end ".?!"
+  "Characters that end a sentence before a space or the end of the text.
+Not before a word in lowercase, so that \"3.5\" and \"e.g. this\" do not.")
+
+(defconst whisper-gt--sentence-closers "\"'”’)]」』"
+  "Closing quotes and brackets that stay with the sentence they end.")
+
+(defun whisper-gt--sentence-end-at (text i)
+  "Return where the sentence ending at position I of TEXT ends, or nil.
+The end includes following sentence-ending characters and closers."
+  (let ((c (aref text i)))
+    (when (or (seq-contains-p whisper-gt--sentence-end-cjk c)
+              (seq-contains-p whisper-gt--sentence-end c))
+      (let ((end (named-let skip ((j (1+ i)))
+                   (if (and (< j (length text))
+                            (or (seq-contains-p whisper-gt--sentence-end (aref text j))
+                                (seq-contains-p whisper-gt--sentence-end-cjk (aref text j))
+                                (seq-contains-p whisper-gt--sentence-closers (aref text j))))
+                       (skip (1+ j))
+                     j))))
+        (if (and (not (seq-contains-p whisper-gt--sentence-end-cjk c))
+                 (< end (length text))
+                 (or (not (string-match-p "[[:space:]]" (string (aref text end))))
+                     ;; Without this binding [[:lower:]] matches capitals too.
+                     (let ((case-fold-search nil))
+                       (string-match-p "\\`[[:space:]]*[[:lower:]]"
+                                       (substring text end)))))
+            nil
+          end)))))
+
+(defun whisper-gt--sentences (text)
+  "Return the sentences of TEXT, trimmed, in order."
+  (seq-remove
+   #'string-empty-p
+   (named-let split ((start 0) (i 0) (sentences '()))
+     (cond
+      ((>= i (length text))
+       (reverse (cons (string-trim (substring text start)) sentences)))
+      ((whisper-gt--sentence-end-at text i)
+       (let ((end (whisper-gt--sentence-end-at text i)))
+         (split end end (cons (string-trim (substring text start end)) sentences))))
+      (t (split start (1+ i) sentences))))))
+
+(defun whisper-gt--text-join (left right)
+  "Join LEFT and RIGHT with a space, except next to Chinese or Japanese."
+  (cond
+   ((string-empty-p left) right)
+   ((string-empty-p right) left)
+   ((or (string-match-p "[\u3000-\u9fff\uff00-\uffef]\\'" left)
+        (string-match-p "\\`[\u3000-\u9fff\uff00-\uffef]" right))
+    (concat left right))
+   (t (concat left " " right))))
+
+(defun whisper-gt-paragraphs-format (segments pause)
+  "Write SEGMENTS as sentences, one to a line, in paragraphs.
+SEGMENTS are plists (:start :end :text), in order.  A pause of at least
+PAUSE seconds between the end of one segment and the start of the next
+ends a paragraph; paragraphs are separated by an empty line.  The text
+of a paragraph is joined and split again at the end of each sentence,
+because segments do not follow sentences."
+  (let* ((paragraphs
+          (reverse
+           (car (seq-reduce
+                 (lambda (acc segment)
+                   (let ((paragraphs (car acc)) (previous (cdr acc)))
+                     (cons (if (and previous
+                                    (>= (- (plist-get segment :start)
+                                           (plist-get previous :end))
+                                        pause))
+                               (cons (plist-get segment :text) paragraphs)
+                             (cons (whisper-gt--text-join (car paragraphs)
+                                                          (plist-get segment :text))
+                                   (cdr paragraphs)))
+                           segment)))
+                 segments
+                 (cons (list "") nil))))))
+    (string-join
+     (seq-remove #'string-empty-p
+                 (mapcar (lambda (p) (string-join (whisper-gt--sentences p) "\n"))
+                         paragraphs))
+     "\n\n")))
+
+(defun whisper-gt--time-format (seconds)
+  "Return SECONDS as \"mm:ss\", or \"h:mm:ss\" from an hour on."
+  (let* ((total (max 0 (floor seconds)))
+         (hours (/ total 3600)))
+    (if (> hours 0)
+        (format "%d:%02d:%02d" hours (/ (% total 3600) 60) (% total 60))
+      (format "%02d:%02d" (/ total 60) (% total 60)))))
+
+(defun whisper-gt-timestamped-format (segments offset)
+  "Write SEGMENTS of a chunk recorded OFFSET seconds after the start.
+Return a heading \"[C START END]\", from the start of the first segment
+to the end of the last, followed by one line \"[START END] TEXT\" per
+segment; times are from the start of the recording.  Return \"\" when
+there are no segments."
+  (if (null segments)
+      ""
+    (let ((span (lambda (segment key)
+                  (whisper-gt--time-format (+ offset (plist-get segment key))))))
+      (string-join
+       (cons (format "[C %s %s]" (funcall span (car segments) :start)
+                     (funcall span (car (last segments)) :end))
+             (mapcar (lambda (segment)
+                       (format "[%s %s] %s" (funcall span segment :start)
+                               (funcall span segment :end) (plist-get segment :text)))
+                     segments))
+       "\n"))))
+
 ;;;; Dictation
 
-(defcustom whisper-gt-chunk-separator " "
-  "Text inserted between the texts of two consecutive chunks."
+(defcustom whisper-gt-chunk-separator "\n\n"
+  "Text inserted between the texts of two consecutive chunks.
+The default, an empty line, makes each chunk a paragraph of its own."
   :type 'string
   :group 'whisper-gt)
 
@@ -263,11 +446,22 @@ It receives the text and returns the text to insert."
 
 (defun whisper-gt-clean-text (text)
   "Return TEXT without spaces or tabs at the start of its lines.
-whisper.cpp writes each segment it recognizes on its own line, starting
-with a space.  The line breaks are kept, blank lines are removed, and
-the text is trimmed at both ends."
+The line breaks, empty lines included, are kept, and the text is
+trimmed at both ends."
   (string-trim
-   (replace-regexp-in-string "\n[ \t\n]*" "\n" text)))
+   (replace-regexp-in-string "\n[ \t]+" "\n" text)))
+
+(defcustom whisper-gt-paragraph-pause 2.0
+  "Seconds of pause between two segments that start a new paragraph."
+  :type 'number
+  :group 'whisper-gt)
+
+(defcustom whisper-gt-drop-silence t
+  "Non-nil to ask the recording server to drop long pauses.
+Then each stretch of speech is a chunk of its own, sent with its offset
+from the start of the recording, which a timestamped dictation needs."
+  :type 'boolean
+  :group 'whisper-gt)
 
 (defvar whisper-gt--dictation nil
   "The dictation in progress, or nil.
@@ -279,7 +473,8 @@ A plist with these keys:
   :next     the number of the next chunk whose text is to be inserted;
   :pending  an alist (NUMBER . TEXT-OR-NIL) of results not yet inserted;
   :inserted non-nil once some text has been inserted;
-  :stopped  non-nil once the server has sent recording_stopped.")
+  :stopped  non-nil once the server has sent recording_stopped;
+  :mode     `plain' or `timestamped'.")
 
 (defun whisper-gt--plist-with (plist &rest pairs)
   "Return a copy of PLIST with the KEY VALUE PAIRS set."
@@ -393,22 +588,40 @@ ignored."
       (whisper-gt--dictation-maybe-finish)
       (whisper-gt--dictation-report-remaining))))
 
+(defun whisper-gt--chunk-text (mode segments offset)
+  "Return the text of a chunk's SEGMENTS for a dictation in MODE.
+MODE is `plain' or `timestamped'; OFFSET is the chunk's offset from
+the start of the recording, needed only for `timestamped'."
+  (pcase mode
+    ('timestamped (whisper-gt-timestamped-format segments offset))
+    (_ (whisper-gt-paragraphs-format segments whisper-gt-paragraph-pause))))
+
+(defun whisper-gt--chunk-transcribe (id number mode event)
+  "Transcribe the chunk of EVENT, number NUMBER of dictation ID in MODE."
+  (let ((offset (plist-get event :offset)))
+    (if (and (eq mode 'timestamped) (null offset))
+        (whisper-gt--dictation-result
+         id number nil
+         "the recording server sent no offset; is drop_silence on, and is it up to date?")
+      (whisper-gt-transcribe-segments
+       (plist-get event :audio_file)
+       (lambda (segments error)
+         (whisper-gt--dictation-result
+          id number (and segments (whisper-gt--chunk-text mode segments offset)) error))))))
+
 (defun whisper-gt--dictation-event (event)
   "Act on EVENT from the recording server for the dictation in progress."
   (let ((d whisper-gt--dictation))
     (when d
       (pcase (plist-get event :type)
         ("recording_started"
-         (message "Whisper: recording; M-x whisper-gt-transcribe again to stop"))
+         (message "Whisper: recording; run the same command again to stop"))
         ("chunk_ready"
          (let ((number (1+ (plist-get d :count)))
                (id (plist-get d :id)))
            (setq whisper-gt--dictation (whisper-gt--plist-with d :count number))
            (if (plist-get event :speech)
-               (whisper-gt-transcribe-file
-                (plist-get event :audio_file)
-                (lambda (text error)
-                  (whisper-gt--dictation-result id number text error)))
+               (whisper-gt--chunk-transcribe id number (plist-get d :mode) event)
              (whisper-gt--dictation-result id number nil nil))))
         ("recording_stopped"
          (setq whisper-gt--dictation (whisper-gt--plist-with d :stopped t))
@@ -420,26 +633,25 @@ ignored."
          (message "Whisper: the recording server reported: %s"
                   (plist-get event :error)))))))
 
-;;;###autoload
-(defun whisper-gt-transcribe ()
-  "Start dictating, or stop the dictation in progress.
-When starting, the text of the dictation is inserted at point in the
-current buffer: each piece goes after the text inserted before it,
-even if point moves or another buffer is selected in the meantime.
-When stopping, the rest of the audio is transcribed and inserted, and
-the dictation ends once all of it has been.  Then the inserted text is
-the active region, and point is at its end."
-  (interactive)
+;; The settings each recording sends; see `whisper-gt-recording-start'.
+(defun whisper-gt--recording-settings ()
+  "Return the start_recording settings that follow from the options."
+  (and whisper-gt-drop-silence '((drop_silence . t))))
+
+(defun whisper-gt--dictation-toggle (mode)
+  "Start a dictation in MODE at point, or stop the one in progress.
+MODE is `plain' or `timestamped'.  A dictation in progress is stopped
+whichever command started it."
   (cond
    ((null whisper-gt--dictation)
     (whisper-gt-connect)
     (setq whisper-gt--dictation
-          (list :id (list 'dictation)
+          (list :id (list 'dictation) :mode mode
                 :start (copy-marker (point) nil) :marker (copy-marker (point) t)
                 :count 0 :next 1 :pending nil :inserted nil :stopped nil))
     (add-hook 'whisper-gt-event-functions #'whisper-gt--dictation-event)
     (condition-case err
-        (whisper-gt-recording-start)
+        (whisper-gt-recording-start (whisper-gt--recording-settings))
       (error (whisper-gt--dictation-finish)
              (signal (car err) (cdr err))))
     (message "Whisper: starting the recording..."))
@@ -448,6 +660,35 @@ the active region, and point is at its end."
    (t
     (whisper-gt-recording-stop)
     (message "Whisper: stopping; the rest is being transcribed"))))
+
+;;;###autoload
+(defun whisper-gt-transcribe ()
+  "Start dictating, or stop the dictation in progress.
+When starting, the text of the dictation is inserted at point in the
+current buffer: each piece goes after the text inserted before it,
+even if point moves or another buffer is selected in the meantime.
+The text is written one sentence to a line, and a pause of at least
+`whisper-gt-paragraph-pause' seconds, or the end of a chunk, starts a
+new paragraph.
+When stopping, the rest of the audio is transcribed and inserted, and
+the dictation ends once all of it has been.  Then the inserted text is
+the active region, and point is at its end."
+  (interactive)
+  (whisper-gt--dictation-toggle 'plain))
+
+;;;###autoload
+(defun whisper-gt-transcribe-timestamped ()
+  "Start a timestamped dictation, or stop the dictation in progress.
+Like `whisper-gt-transcribe', but each chunk is written as a line
+\"[C START END]\" followed by one line \"[START END] TEXT\" per segment,
+with times counted from the start of the recording (mm:ss, or h:mm:ss
+from an hour on).  The times leave out the silence around the speech
+only when the transcription server has a VAD model; see
+`whisper-gt-server-vad'.  Needs `whisper-gt-drop-silence'."
+  (interactive)
+  (unless (or whisper-gt--dictation whisper-gt-drop-silence)
+    (user-error "Whisper: a timestamped dictation needs `whisper-gt-drop-silence'"))
+  (whisper-gt--dictation-toggle 'timestamped))
 
 ;;;###autoload
 (defun whisper-gt-transcribe-abort ()
