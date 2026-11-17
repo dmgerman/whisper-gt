@@ -240,13 +240,16 @@
 (defmacro whisper-gt-test-with-servers (&rest body)
   "Run BODY with the servers replaced by stubs.
 In BODY, `callbacks' is an alist (AUDIO-FILE . CALLBACK) of the
-transcriptions requested, most recent first, and `stops' counts the
-stop_recording commands sent.  No transcription answers until BODY
+transcriptions requested, most recent first, `requests' an alist
+(AUDIO-FILE . OTHER-ARGUMENTS) of those sent as text, and `stops'
+counts the stop_recording commands sent.  No transcription answers until BODY
 calls its callback."
   (declare (indent 0) (debug t))
   `(let ((callbacks '())
+         (requests '())
          (stops 0)
          (whisper-gt--dictation nil)
+         (whisper-gt--processor-test nil)
          (whisper-gt-event-functions '()))
      (cl-letf (((symbol-function 'whisper-gt-connect) #'ignore)
                ((symbol-function 'whisper-gt-recording-start) #'ignore)
@@ -255,6 +258,11 @@ calls its callback."
                ((symbol-function 'whisper-gt-transcribe-segments)
                 (lambda (file callback &rest _)
                   (push (cons file callback) callbacks)
+                  nil))
+               ((symbol-function 'whisper-gt-transcribe-file)
+                (lambda (file callback &rest args)
+                  (push (cons file callback) callbacks)
+                  (push (cons file args) requests)
                   nil)))
        ,@body)))
 
@@ -371,11 +379,11 @@ That holds even when point was moved and text typed before it."
       (cl-letf (((symbol-function 'whisper-gt-recording-start)
                  (lambda (&optional settings) (setq sent settings))))
         (with-temp-buffer
-          (let ((whisper-gt-drop-silence t))
+          (let ((whisper-gt-drop-silence t) (whisper-gt-silence-threshold 1.0))
             (whisper-gt-transcribe)
-            (should (equal sent '((drop_silence . t))))
+            (should (equal sent '((drop_silence . t) (silence_threshold . 1.0))))
             (whisper-gt-transcribe-abort))
-          (let ((whisper-gt-drop-silence nil))
+          (let ((whisper-gt-drop-silence nil) (whisper-gt-silence-threshold nil))
             (whisper-gt-transcribe)
             (should (null sent))
             (whisper-gt-transcribe-abort)))))))
@@ -445,6 +453,87 @@ That holds even when point was moved and text typed before it."
         (whisper-gt-test--answer callbacks "/c1.wav" "kept")
         (should (equal (car kill-ring) "kept"))
         (should (equal (buffer-string) ""))))))
+
+;;;; Processor test
+
+(defmacro whisper-gt-test-with-messages (&rest body)
+  "Run BODY with `message' collecting into `messages', most recent first."
+  (declare (indent 0) (debug t))
+  `(let ((messages '()))
+     (cl-letf (((symbol-function 'message)
+                (lambda (format &rest args)
+                  (push (apply #'format-message format args) messages))))
+       ,@body)))
+
+(ert-deftest whisper-gt-test-processor-test-shows-each-chunk ()
+  "Each chunk with speech is shown with its transcription time."
+  (whisper-gt-test-with-servers
+    (whisper-gt-test-with-messages
+      (let ((whisper-gt-command-delete-chunks nil))
+        (whisper-gt-processor-test)
+        (whisper-gt-test--chunk "/c1.wav" t 1.0)
+        (whisper-gt-test--chunk "/c2.wav" nil 3.0)
+        (whisper-gt-test--chunk "/c3.wav" t 5.0)
+        (should (equal (mapcar #'car callbacks) '("/c3.wav" "/c1.wav")))
+        (funcall (cdr (assoc "/c3.wav" callbacks)) "next line" nil)
+        (should (string-match-p "\\`next line (whisper [0-9.]+ s)\\'" (car messages)))
+        (funcall (cdr (assoc "/c1.wav" callbacks)) nil "the transcription server at x does not answer")
+        (should (equal (car messages) "Whisper: the transcription server at x does not answer"))))))
+
+(ert-deftest whisper-gt-test-command-transcribe-uses-text-prompt-and-deletes ()
+  "Command mode asks for text without the VAD, with the prompt; deletes the chunk."
+  (whisper-gt-test-with-servers
+    (let ((file (make-temp-file "whisper-gt-chunk" nil ".wav"))
+          (result nil))
+      (let ((whisper-gt-command-prompt "undo, next line")
+            (whisper-gt-command-delete-chunks t))
+        (whisper-gt--command-transcribe file (lambda (text _error seconds)
+                                                (setq result (list text seconds))))
+        ;; language nil, translate nil, fields with the prompt
+        (should (equal (cdr (assoc file requests)) '(nil nil (("prompt" . "undo, next line")))))
+        (funcall (cdr (assoc file callbacks)) "undo" nil)
+        (should (equal (car result) "undo"))
+        (should (numberp (cadr result)))
+        (should-not (file-exists-p file))))))
+
+(ert-deftest whisper-gt-test-command-recording-settings ()
+  (let ((whisper-gt-command-silence-threshold 0.5))
+    (should (equal (json-parse-string
+                    (whisper-gt--command-json "start_recording"
+                                              (whisper-gt--command-recording-settings))
+                    :object-type 'alist :false-object :false)
+                   '((command . "start_recording") (drop_silence . t)
+                     (silence_threshold . 0.5) (keep_full_recording . :false))))))
+
+(ert-deftest whisper-gt-test-processor-test-runs-until-stopped ()
+  (whisper-gt-test-with-servers
+    (whisper-gt-test-with-messages
+      (let ((sent :none))
+        (cl-letf (((symbol-function 'whisper-gt-recording-start)
+                   (lambda (&optional settings) (setq sent settings))))
+          (let ((whisper-gt-command-silence-threshold 0.5))
+            (whisper-gt-processor-test)))
+        (should (equal sent '((drop_silence . t) (silence_threshold . 0.5)
+                              (keep_full_recording . :json-false))))
+        (should whisper-gt--processor-test)
+        (should (memq #'whisper-gt--processor-test-event whisper-gt-event-functions))
+        (whisper-gt-processor-test)
+        (should (= stops 1))
+        (whisper-gt-processor-test)
+        (should (= stops 1))
+        (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+        (should (null whisper-gt--processor-test))
+        (should-not (memq #'whisper-gt--processor-test-event whisper-gt-event-functions))))))
+
+(ert-deftest whisper-gt-test-processor-test-and-dictation-exclude-each-other ()
+  (whisper-gt-test-with-servers
+    (with-temp-buffer
+      (whisper-gt-transcribe)
+      (should-error (whisper-gt-processor-test) :type 'user-error)
+      (whisper-gt-transcribe-abort)
+      (whisper-gt-processor-test)
+      (should-error (whisper-gt-transcribe) :type 'user-error)
+      (should-error (whisper-gt-transcribe-timestamped) :type 'user-error))))
 
 ;;;; Connecting
 

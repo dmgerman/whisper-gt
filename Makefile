@@ -20,6 +20,10 @@ HELP_EXTRA = "  make test-live      tests against a real recording server (see t
 
 include Makefile.common
 
+# A stale whisper-gt.elc is loaded in preference to newer source, so the
+# tests would run against old code: compile first.
+test: compile
+
 # Tests against a real recording server, started by the tests themselves
 # with --test-file and --port 0.  Opt-in: both variables must name the
 # Python and the whisper_stream.py to use; nothing is detected.

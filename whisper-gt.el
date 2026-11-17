@@ -227,12 +227,12 @@ form fields, (NAME . VALUE) with strings."
     (cons nil (format "the transcription server reported: %s" (string-trim output))))
    (t (cons (string-trim output) nil))))
 
-(defun whisper-gt-transcribe-file (file callback &optional language translate)
+(defun whisper-gt-transcribe-file (file callback &optional language translate fields)
   "Send the audio FILE to the transcription server; return the process.
 When it has answered, call CALLBACK with two arguments: the text and
-nil, or nil and a message saying what went wrong.  LANGUAGE and
-TRANSLATE are as in `whisper-gt--curl-arguments'.  Emacs does not
-wait for the answer."
+nil, or nil and a message saying what went wrong.  LANGUAGE, TRANSLATE
+and FIELDS are as in `whisper-gt--curl-arguments'.  The request does
+not ask for the VAD.  Emacs does not wait for the answer."
   (unless (file-readable-p file)
     (user-error "Whisper: cannot read the audio file %s" file))
   (let ((buffer (generate-new-buffer " *whisper-gt transcribe*")))
@@ -240,7 +240,7 @@ wait for the answer."
      :name "whisper-gt-transcribe"
      :buffer buffer
      :command (cons whisper-gt-curl-program
-                    (whisper-gt--curl-arguments file language translate))
+                    (whisper-gt--curl-arguments file language translate nil fields))
      :connection-type 'pipe
      :noquery t
      :sentinel
@@ -463,6 +463,40 @@ from the start of the recording, which a timestamped dictation needs."
   :type 'boolean
   :group 'whisper-gt)
 
+(defcustom whisper-gt-silence-threshold 1.0
+  "Seconds of silence that end a chunk, or nil for the server's default.
+With `whisper-gt-drop-silence', the recording server counts the silence
+after speech in blocks of half a second, and the block in which speech
+ends counts as speech, so a chunk ends after a pause of this value to
+half a second more.  Without it, the server starts counting only after
+about one second of silence."
+  :type '(choice (const :tag "The server's default" nil) number)
+  :group 'whisper-gt)
+
+(defcustom whisper-gt-command-silence-threshold 0.5
+  "Seconds of silence that end an utterance in command mode.
+Commands are short, so this is shorter than
+`whisper-gt-silence-threshold'; the shorter it is, the sooner a
+command is transcribed after it is said."
+  :type 'number
+  :group 'whisper-gt)
+
+(defcustom whisper-gt-command-prompt nil
+  "Text sent to the transcription server as a prompt in command mode.
+For example the command vocabulary, \"undo, next line, previous line\",
+which makes Whisper more likely to write those words.  Nil sends none."
+  :type '(choice (const :tag "None" nil) string)
+  :group 'whisper-gt)
+
+(defcustom whisper-gt-command-delete-chunks t
+  "Non-nil to delete each chunk file in command mode once transcribed."
+  :type 'boolean
+  :group 'whisper-gt)
+
+(defvar whisper-gt--processor-test nil
+  "The processor test in progress, or nil.
+A plist: :stopping is non-nil once it has been asked to stop.")
+
 (defvar whisper-gt--dictation nil
   "The dictation in progress, or nil.
 A plist with these keys:
@@ -636,13 +670,17 @@ the start of the recording, needed only for `timestamped'."
 ;; The settings each recording sends; see `whisper-gt-recording-start'.
 (defun whisper-gt--recording-settings ()
   "Return the start_recording settings that follow from the options."
-  (and whisper-gt-drop-silence '((drop_silence . t))))
+  (append (and whisper-gt-drop-silence '((drop_silence . t)))
+          (and whisper-gt-silence-threshold
+               `((silence_threshold . ,whisper-gt-silence-threshold)))))
 
 (defun whisper-gt--dictation-toggle (mode)
   "Start a dictation in MODE at point, or stop the one in progress.
 MODE is `plain' or `timestamped'.  A dictation in progress is stopped
 whichever command started it."
   (cond
+   ((and (null whisper-gt--dictation) whisper-gt--processor-test)
+    (user-error "Whisper: the processor test is running; stop it first"))
    ((null whisper-gt--dictation)
     (whisper-gt-connect)
     (setq whisper-gt--dictation
@@ -705,6 +743,90 @@ already inserted stays."
         (user-error (message "%s" (error-message-string err)))))
     (whisper-gt--dictation-finish)
     (message "Whisper: dictation aborted")))
+
+;;;; Processor test
+
+(defun whisper-gt--processor-test-finish ()
+  "End the processor test: stop listening to the server's events."
+  (remove-hook 'whisper-gt-event-functions #'whisper-gt--processor-test-event)
+  (setq whisper-gt--processor-test nil))
+
+(defun whisper-gt--command-recording-settings ()
+  "Return the start_recording settings of command mode.
+keep_full_recording asks the server not to write the full recording,
+so that the silence between commands is not stored; a server that
+does not know the setting ignores it."
+  `((drop_silence . t)
+    (silence_threshold . ,whisper-gt-command-silence-threshold)
+    (keep_full_recording . :json-false)))
+
+(defun whisper-gt--command-transcribe (file callback)
+  "Transcribe the command in FILE as command mode does; return the process.
+CALLBACK receives the text (or nil), an error message (or nil) and the
+seconds the transcription took.  The request asks for text without the
+VAD, with `whisper-gt-command-prompt'; with
+`whisper-gt-command-delete-chunks' the file is deleted afterwards."
+  (let ((sent (float-time)))
+    (whisper-gt-transcribe-file
+     file
+     (lambda (text error)
+       (when (and whisper-gt-command-delete-chunks (file-exists-p file))
+         (delete-file file))
+       (funcall callback text error (- (float-time) sent)))
+     nil nil
+     (and whisper-gt-command-prompt `(("prompt" . ,whisper-gt-command-prompt))))))
+
+(defun whisper-gt--processor-test-event (event)
+  "Show the text of each chunk with speech in EVENT, for the processor test."
+  (let ((test whisper-gt--processor-test))
+    (when test
+      (pcase (plist-get event :type)
+        ("chunk_ready"
+         ;; An answer that arrives after the recording stopped is still shown.
+         (when (plist-get event :speech)
+           (whisper-gt--command-transcribe
+            (plist-get event :audio_file)
+            (lambda (text error seconds)
+              (cond
+               (error (message "Whisper: %s" error))
+               ((and text (not (string-empty-p text)))
+                (message "%s (whisper %.2f s)" text seconds)))))))
+        ("recording_stopped"
+         (whisper-gt--processor-test-finish)
+         (message "Whisper: processor test stopped"))
+        ("error"
+         (message "Whisper: the recording server reported: %s"
+                  (plist-get event :error)))))))
+
+;;;###autoload
+(defun whisper-gt-processor-test ()
+  "Start listening, showing the text of each stretch of speech; or stop.
+While it runs, every chunk with speech is transcribed as in command
+mode and its text shown with `message', followed by the seconds the
+transcription took.  It runs until this command is called again.  It
+is a test of using each chunk as one command; it cannot run while a
+dictation is in progress.  See `whisper-gt-command-silence-threshold',
+`whisper-gt-command-prompt' and `whisper-gt-command-delete-chunks'."
+  (interactive)
+  (cond
+   (whisper-gt--dictation
+    (user-error "Whisper: a dictation is in progress"))
+   ((null whisper-gt--processor-test)
+    (whisper-gt-connect)
+    (setq whisper-gt--processor-test (list :stopping nil))
+    (add-hook 'whisper-gt-event-functions #'whisper-gt--processor-test-event)
+    (condition-case err
+        (whisper-gt-recording-start (whisper-gt--command-recording-settings))
+      (error (whisper-gt--processor-test-finish)
+             (signal (car err) (cdr err))))
+    (message "Whisper: processor test listening; M-x whisper-gt-processor-test to stop"))
+   ((plist-get whisper-gt--processor-test :stopping)
+    (message "Whisper: the processor test is stopping"))
+   (t
+    (setq whisper-gt--processor-test
+          (whisper-gt--plist-with whisper-gt--processor-test :stopping t))
+    (whisper-gt-recording-stop)
+    (message "Whisper: stopping the processor test"))))
 
 (provide 'whisper-gt)
 

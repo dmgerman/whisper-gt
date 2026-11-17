@@ -91,6 +91,10 @@ WHISPER_GT_STREAM_SCRIPT=/path/to/whisper_stream.py make test-live
 #+end_src
 
 They check that a pause splits the dictation into chunks according to
-=silence_threshold=.  The server starts its silence timer only after
-about 1 s without speech, so a cut needs a pause of about 1 s plus
-=silence_threshold=.
+=silence_threshold=.  How long a pause must be depends on the mode of
+the recording server.  With =drop_silence= (whisper-gt's default) it
+counts the silence after speech in blocks of half a second, so a cut
+needs a pause of =silence_threshold= to half a second more.  Without it,
+the server starts its silence timer only after about 1 s without
+speech, so a cut needs about 1 s plus =silence_threshold=; the chunking
+tests use that mode.

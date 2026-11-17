@@ -150,7 +150,7 @@ Also check that the inserted text is the active region, point at its end."
           ;; Until the segment settings are options (emacs-0a8.4), send
           ;; them by wrapping the start command.
           (cl-letf (((symbol-function 'whisper-gt-recording-start)
-                     (lambda (&optional sent) (funcall start (append settings sent)))))
+                     (lambda (&optional sent) (funcall start (append sent settings)))))
             (funcall (or command #'whisper-gt-transcribe)))
           ;; The end of the test file ends the recording, as stopping it
           ;; would, so the dictation finishes by itself.
@@ -206,6 +206,45 @@ chunk; its times count from the start of the recording, so they increase."
     (should (equal headings (sort (copy-sequence headings) #'<)))
     (should (string-match-p "^\\[[0-9:]+ [0-9:]+\\] Alpha" text))
     (should (string-match-p "^\\[[0-9:]+ [0-9:]+\\] Delta" text))))
+
+(ert-deftest whisper-gt-live-test-processor-test ()
+  "The processor test shows one message per phrase, while Emacs keeps running."
+  (skip-unless (and (whisper-gt-live--enabled-p) whisper-gt-live--transcriber))
+  (let* ((directory (make-temp-file "whisper-gt-live" t))
+         (fixture (whisper-gt-live--fixture directory 2 whisper-gt-live--phrases))
+         (server (whisper-gt-live--server-start (car fixture) directory))
+         (whisper-gt-recorder-url (format "ws://127.0.0.1:%d" (cdr server)))
+         (whisper-gt-transcriber-url whisper-gt-live--transcriber)
+         (whisper-gt--socket nil)
+         (whisper-gt--dictation nil)
+         (whisper-gt--processor-test nil)
+         (whisper-gt-event-functions '())
+         (shown '())
+         (start (symbol-function 'whisper-gt-recording-start)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'whisper-gt-recording-start)
+                   (lambda (&optional sent)
+                     (funcall start (append sent '((silence_threshold . 0.5))))))
+                  ((symbol-function 'message)
+                   (lambda (format &rest args)
+                     (push (apply #'format-message format args) shown))))
+          (whisper-gt-processor-test)
+          ;; The end of the test file stops the recording.
+          (with-timeout ((+ (cdr fixture) 60) (error "The processor test did not stop"))
+            (while whisper-gt--processor-test
+              (accept-process-output nil 0.1)))
+          ;; Answers can arrive after recording_stopped.
+          (with-timeout (30 nil)
+            (while (< (seq-count (lambda (m) (not (string-prefix-p "Whisper:" m))) shown) 4)
+              (accept-process-output nil 0.1)))
+          (let ((texts (reverse (seq-remove (lambda (m) (string-prefix-p "Whisper:" m)) shown))))
+            (princ (format "processor test messages: %S\n" texts))
+            (should (= (length texts) 4))
+            (should (string-match-p "alpha.*bravo.*charlie.*delta"
+                                    (downcase (string-join texts " "))))))
+      (whisper-gt-disconnect)
+      (delete-process (car server))
+      (delete-directory directory t))))
 
 (provide 'whisper-gt-live-test)
 
