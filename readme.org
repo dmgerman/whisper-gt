@@ -1,0 +1,48 @@
+#+title: whisper-gt
+#+author: Daniel M. German
+
+=whisper-gt= is speech input for Emacs through two local servers:
+
+- a recording server, =whisper_stream.py= from the hs_whisper-gt
+  Hammerspoon 2 Spoon, which records from the microphone and writes
+  the recording as audio files, cut at pauses; Emacs talks to it over a
+  WebSocket;
+- a transcription server, whisper.cpp's =whisper-server=, which turns
+  one audio file into text.
+
+Emacs connects to both directly; Hammerspoon does not need to be
+running.  Both servers must already be running: whisper-gt does not
+start or stop them.
+
+The package is at an early stage: it has the client functions, but not
+yet a command that records, transcribes and inserts the text.
+
+* Configuration
+
+| Option                         | Default                            |
+|--------------------------------+------------------------------------|
+| =whisper-gt-recorder-url=      | =ws://127.0.0.1:12341=             |
+| =whisper-gt-transcriber-url=   | =http://127.0.0.1:8080/inference=  |
+| =whisper-gt-connect-timeout=   | 5 seconds                          |
+| =whisper-gt-curl-program=      | =curl=                             |
+| =whisper-gt-event-functions=   | =(whisper-gt-event-log)=           |
+
+* Functions
+
+- =whisper-gt-connect=, =whisper-gt-disconnect=,
+  =whisper-gt-connected-p= :: the WebSocket connection to the
+  recording server.
+- =whisper-gt-recording-start=, =whisper-gt-recording-stop=,
+  =whisper-gt-status-request= :: send the server's commands.  Every
+  event the server sends is passed to the functions in
+  =whisper-gt-event-functions=, as a plist such as
+  =(:type "chunk_ready" :audio_file "/tmp/..." :speech t)=.
+- =whisper-gt-transcribe-file= :: send one audio file to the
+  transcription server and call back with the text.
+
+* Development
+
+#+begin_src sh
+make test       # ERT tests
+make check-ci   # compile, lint, checkdoc, tests on Emacs 30 and 31, melpazoid
+#+end_src

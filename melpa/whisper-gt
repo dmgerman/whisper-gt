@@ -1,0 +1,3 @@
+(whisper-gt
+ :fetcher github
+ :repo "dmgerman/whisper-gt")

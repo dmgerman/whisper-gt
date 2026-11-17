@@ -1,0 +1,6 @@
+*~
+*.elc
+.elpa/
+.elpa-melpa/
+.melpazoid/
+.claude
