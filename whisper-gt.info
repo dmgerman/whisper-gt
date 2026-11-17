@@ -74,6 +74,19 @@ File: whisper-gt.info,  Node: Development,  Prev: Functions,  Up: Top
      make test       # ERT tests
      make check-ci   # compile, lint, checkdoc, tests on Emacs 30 and 31, melpazoid
 
+   ‘make test-live’ runs the tests in ‘test/live/’ against a recording
+server they start themselves, reading a generated WAV file (two spoken
+sentences with a pause) instead of the microphone.  Name the Python and
+the server explicitly; nothing is detected:
+
+     WHISPER_GT_STREAM_PYTHON=/path/to/python3 \
+     WHISPER_GT_STREAM_SCRIPT=/path/to/whisper_stream.py make test-live
+
+   They check that a pause splits the dictation into chunks according to
+‘silence_threshold’.  The server starts its silence timer only after
+about 1 s without speech, so a cut needs a pause of about 1 s plus
+‘silence_threshold’.
+
 
 Tag Table:
 Node: Top180

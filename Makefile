@@ -16,4 +16,22 @@ TEST_DIR = test
 
 INFO_SRC = readme.org
 
+HELP_EXTRA = "  make test-live      tests against a real recording server (see test/live/)"
+
 include Makefile.common
+
+# Tests against a real recording server, started by the tests themselves
+# with --test-file and --port 0.  Opt-in: both variables must name the
+# Python and the whisper_stream.py to use; nothing is detected.
+.PHONY: test-live
+test-live: $(ELPA_DIR)/.installed
+	@if [ -z "$$WHISPER_GT_STREAM_PYTHON" ] || [ -z "$$WHISPER_GT_STREAM_SCRIPT" ]; then \
+	  echo "test-live: set WHISPER_GT_STREAM_PYTHON and WHISPER_GT_STREAM_SCRIPT"; exit 1; \
+	fi
+	@echo "test-live: $$($(EMACS) --version | head -1)"
+	@echo "test-live: python $$WHISPER_GT_STREAM_PYTHON ($$($$WHISPER_GT_STREAM_PYTHON --version 2>&1))"
+	@echo "test-live: server $$WHISPER_GT_STREAM_SCRIPT"
+	@echo "test-live: transcriber $${WHISPER_GT_TRANSCRIBER_URL:-(not set: dictation test skipped)}"
+	$(EMACS_BATCH) -L . -L $(TEST_DIR)/live \
+	  -l $(TEST_DIR)/live/whisper-gt-live-test.el \
+	  -f ert-run-tests-batch-and-exit

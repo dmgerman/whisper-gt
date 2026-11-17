@@ -248,6 +248,223 @@ wait for the answer."
            (kill-buffer buffer)
            (funcall callback (car result) (cdr result))))))))
 
+;;;; Dictation
+
+(defcustom whisper-gt-chunk-separator " "
+  "Text inserted between the texts of two consecutive chunks."
+  :type 'string
+  :group 'whisper-gt)
+
+(defcustom whisper-gt-cleanup-function #'whisper-gt-clean-text
+  "Function applied to the text of each chunk before it is inserted.
+It receives the text and returns the text to insert."
+  :type 'function
+  :group 'whisper-gt)
+
+(defun whisper-gt-clean-text (text)
+  "Return TEXT without spaces or tabs at the start of its lines.
+whisper.cpp writes each segment it recognizes on its own line, starting
+with a space.  The line breaks are kept, blank lines are removed, and
+the text is trimmed at both ends."
+  (string-trim
+   (replace-regexp-in-string "\n[ \t\n]*" "\n" text)))
+
+(defvar whisper-gt--dictation nil
+  "The dictation in progress, or nil.
+A plist with these keys:
+  :id       a fresh object identifying this dictation;
+  :start    where the text goes, staying before it;
+  :marker   where the text goes, moving past each insertion;
+  :count    how many chunks have been announced;
+  :next     the number of the next chunk whose text is to be inserted;
+  :pending  an alist (NUMBER . TEXT-OR-NIL) of results not yet inserted;
+  :inserted non-nil once some text has been inserted;
+  :stopped  non-nil once the server has sent recording_stopped.")
+
+(defun whisper-gt--plist-with (plist &rest pairs)
+  "Return a copy of PLIST with the KEY VALUE PAIRS set."
+  (if pairs
+      (apply #'whisper-gt--plist-with
+             (plist-put (copy-sequence plist) (car pairs) (cadr pairs))
+             (cddr pairs))
+    plist))
+
+(defun whisper-gt--ready-texts (next pending)
+  "Return (TEXTS . NEW-NEXT) for the results in PENDING that can be inserted.
+TEXTS are the texts of chunks NEXT, NEXT+1, ... as long as PENDING has
+each of them, in that order; a nil text (a chunk without speech, or a
+failed transcription) is left out.  NEW-NEXT is the first number not
+found."
+  (let ((cell (assq next pending)))
+    (if (null cell)
+        (cons nil next)
+      (let ((rest (whisper-gt--ready-texts (1+ next) pending)))
+        (cons (if (and (cdr cell) (not (string-empty-p (cdr cell))))
+                  (cons (cdr cell) (car rest))
+                (car rest))
+              (cdr rest))))))
+
+(defun whisper-gt--insert (marker text)
+  "Insert TEXT at MARKER, in MARKER's buffer, without moving point there.
+When the buffer has been killed or cannot be changed, put TEXT on the
+kill ring instead and say so."
+  (if (not (buffer-live-p (marker-buffer marker)))
+      (progn (kill-new text)
+             (message "Whisper: the buffer is gone; the text is on the kill ring"))
+    (condition-case err
+        (with-current-buffer (marker-buffer marker)
+          (save-excursion
+            (goto-char marker)
+            (insert text)))
+      ((buffer-read-only text-read-only)
+       (kill-new text)
+       (message "Whisper: %s; the text is on the kill ring"
+                (error-message-string err))))))
+
+(defun whisper-gt--dictation-current-p (id)
+  "Return non-nil when ID identifies the dictation in progress."
+  (and whisper-gt--dictation (eq id (plist-get whisper-gt--dictation :id))))
+
+(defun whisper-gt--dictation-finish ()
+  "End the dictation in progress: stop listening to the server's events."
+  (remove-hook 'whisper-gt-event-functions #'whisper-gt--dictation-event)
+  (when whisper-gt--dictation
+    (set-marker (plist-get whisper-gt--dictation :marker) nil)
+    (set-marker (plist-get whisper-gt--dictation :start) nil))
+  (setq whisper-gt--dictation nil))
+
+(defun whisper-gt--select-inserted (start end)
+  "Make the text from START to END, two markers, the active region.
+Point goes to END, in the buffer and in every window showing it."
+  (let ((buffer (marker-buffer end)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (goto-char end)
+        (push-mark start t t))
+      (dolist (window (get-buffer-window-list buffer nil t))
+        (set-window-point window end)))))
+
+(defun whisper-gt--dictation-maybe-finish ()
+  "Finish the dictation when it has stopped and every chunk has been inserted.
+When text was inserted, it becomes the active region, with point at
+its end."
+  (let ((d whisper-gt--dictation))
+    (when (and d (plist-get d :stopped)
+               (> (plist-get d :next) (plist-get d :count)))
+      (when (plist-get d :inserted)
+        (whisper-gt--select-inserted (plist-get d :start) (plist-get d :marker)))
+      (whisper-gt--dictation-finish)
+      (message "Whisper: dictation done"))))
+
+(defun whisper-gt--dictation-report-remaining ()
+  "Say how many chunks are still being transcribed, once recording has stopped."
+  (let ((d whisper-gt--dictation))
+    (when (and d (plist-get d :stopped))
+      (let ((remaining (- (1+ (plist-get d :count)) (plist-get d :next))))
+        (when (> remaining 0)
+          (message "Whisper: recording stopped; transcribing %d chunk%s..."
+                   remaining (if (= remaining 1) "" "s")))))))
+
+(defun whisper-gt--dictation-result (id number text error)
+  "Record the result of chunk NUMBER of dictation ID, and insert what is ready.
+TEXT is the transcription, or nil; ERROR, when non-nil, says why there
+is no text.  Results for a dictation that is no longer in progress are
+ignored."
+  (when (whisper-gt--dictation-current-p id)
+    (when error
+      (message "Whisper: chunk %d: %s" number error))
+    (let* ((d whisper-gt--dictation)
+           (pending (cons (cons number (and text (funcall whisper-gt-cleanup-function text)))
+                          (plist-get d :pending)))
+           (ready (whisper-gt--ready-texts (plist-get d :next) pending))
+           (texts (car ready))
+           (next (cdr ready)))
+      (when texts
+        (whisper-gt--insert
+         (plist-get d :marker)
+         (concat (if (plist-get d :inserted) whisper-gt-chunk-separator "")
+                 (string-join texts whisper-gt-chunk-separator))))
+      (setq whisper-gt--dictation
+            (whisper-gt--plist-with
+             d
+             :next next
+             :pending (seq-remove (lambda (cell) (< (car cell) next)) pending)
+             :inserted (or (plist-get d :inserted) (and texts t))))
+      (whisper-gt--dictation-maybe-finish)
+      (whisper-gt--dictation-report-remaining))))
+
+(defun whisper-gt--dictation-event (event)
+  "Act on EVENT from the recording server for the dictation in progress."
+  (let ((d whisper-gt--dictation))
+    (when d
+      (pcase (plist-get event :type)
+        ("recording_started"
+         (message "Whisper: recording; M-x whisper-gt-transcribe again to stop"))
+        ("chunk_ready"
+         (let ((number (1+ (plist-get d :count)))
+               (id (plist-get d :id)))
+           (setq whisper-gt--dictation (whisper-gt--plist-with d :count number))
+           (if (plist-get event :speech)
+               (whisper-gt-transcribe-file
+                (plist-get event :audio_file)
+                (lambda (text error)
+                  (whisper-gt--dictation-result id number text error)))
+             (whisper-gt--dictation-result id number nil nil))))
+        ("recording_stopped"
+         (setq whisper-gt--dictation (whisper-gt--plist-with d :stopped t))
+         (whisper-gt--dictation-maybe-finish)
+         (whisper-gt--dictation-report-remaining))
+        ("silence_warning"
+         (message "Whisper: %s" (plist-get event :message)))
+        ("error"
+         (message "Whisper: the recording server reported: %s"
+                  (plist-get event :error)))))))
+
+;;;###autoload
+(defun whisper-gt-transcribe ()
+  "Start dictating, or stop the dictation in progress.
+When starting, the text of the dictation is inserted at point in the
+current buffer: each piece goes after the text inserted before it,
+even if point moves or another buffer is selected in the meantime.
+When stopping, the rest of the audio is transcribed and inserted, and
+the dictation ends once all of it has been.  Then the inserted text is
+the active region, and point is at its end."
+  (interactive)
+  (cond
+   ((null whisper-gt--dictation)
+    (whisper-gt-connect)
+    (setq whisper-gt--dictation
+          (list :id (list 'dictation)
+                :start (copy-marker (point) nil) :marker (copy-marker (point) t)
+                :count 0 :next 1 :pending nil :inserted nil :stopped nil))
+    (add-hook 'whisper-gt-event-functions #'whisper-gt--dictation-event)
+    (condition-case err
+        (whisper-gt-recording-start)
+      (error (whisper-gt--dictation-finish)
+             (signal (car err) (cdr err))))
+    (message "Whisper: starting the recording..."))
+   ((plist-get whisper-gt--dictation :stopped)
+    (message "Whisper: still transcribing the last chunks"))
+   (t
+    (whisper-gt-recording-stop)
+    (message "Whisper: stopping; the rest is being transcribed"))))
+
+;;;###autoload
+(defun whisper-gt-transcribe-abort ()
+  "Abandon the dictation in progress.
+The recording stops, and text not inserted yet is discarded; text
+already inserted stays."
+  (interactive)
+  (if (null whisper-gt--dictation)
+      (message "Whisper: no dictation in progress")
+    (unless (plist-get whisper-gt--dictation :stopped)
+      ;; A server that has gone away cannot be told to stop; abort anyway.
+      (condition-case err
+          (whisper-gt-recording-stop)
+        (user-error (message "%s" (error-message-string err)))))
+    (whisper-gt--dictation-finish)
+    (message "Whisper: dictation aborted")))
+
 (provide 'whisper-gt)
 
 ;;; whisper-gt.el ends here
