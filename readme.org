@@ -135,6 +135,13 @@ command's function.
   While dictating, the inserted text is shown as described under
   Dictation.
 
+=M-x whisper-gt-help=, or KEYWORD + a phrase of =whisper-gt-help-phrases=
+("computer help") in the =command= state, shows the buffer
+=*whisper-help*=: the keywords, each command with the first line of its
+function's documentation, how to start and stop dictating, and the
+listener's state.  It is read-only and made again from the options
+each time; =q= closes it and kills it.
+
 =M-x whisper-gt-processor-test= runs the same listener with no states: it
 shows each utterance's text and how long its transcription took.
 

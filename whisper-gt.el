@@ -1156,6 +1156,13 @@ The whole utterance must be the keyword and the phrase."
   :type '(repeat string)
   :group 'whisper-gt)
 
+(defcustom whisper-gt-help-phrases '("help")
+  "Phrases that, after a keyword, show the help of the command listener.
+The whole utterance must be the keyword and the phrase; see
+`whisper-gt-help'."
+  :type '(repeat string)
+  :group 'whisper-gt)
+
 (defun whisper-gt--keyword-phrase-p (text phrases)
   "Return non-nil when TEXT is a keyword followed by exactly one of PHRASES.
 Case and punctuation are ignored."
@@ -1243,9 +1250,13 @@ pause in the middle of a sentence does not break it."
            (whisper-gt--listener-dictation-end)
          (whisper-gt--listener-insert result)))
       (_
-       (if (whisper-gt--keyword-phrase-p text whisper-gt-listen-phrases)
-           (whisper-gt--listener-dictation-begin)
-         (whisper-gt-command-dispatch text))))))
+       (cond
+        ((whisper-gt--keyword-phrase-p text whisper-gt-listen-phrases)
+         (whisper-gt--listener-dictation-begin))
+        ((whisper-gt--keyword-phrase-p text whisper-gt-help-phrases)
+         ;; From a timer, as commands run: see `whisper-gt-command-dispatch'.
+         (run-at-time 0 nil #'whisper-gt-help))
+        (t (whisper-gt-command-dispatch text)))))))
 
 ;;;###autoload
 (defun whisper-gt-listen-commands (&optional warn-all)
@@ -1322,6 +1333,116 @@ neither inserted nor run as commands."
       (message "Whisper: not dictating")
     (whisper-gt--listener-skip-unhandled)
     (whisper-gt--listener-dictation-end)))
+
+;;;; Help
+
+(defconst whisper-gt-help-buffer-name "*whisper-help*"
+  "The name of the buffer `whisper-gt-help' shows.")
+
+(defun whisper-gt-help-quit ()
+  "Close the help window and kill its buffer."
+  (interactive)
+  (quit-window t))
+
+(defvar-keymap whisper-gt-help-mode-map
+  :parent special-mode-map
+  "q" #'whisper-gt-help-quit)
+
+(define-derived-mode whisper-gt-help-mode special-mode "Whisper-Help"
+  "Mode of the buffer `whisper-gt-help' shows.
+\\{whisper-gt-help-mode-map}")
+
+(defun whisper-gt--quoted-list (strings)
+  "Return STRINGS quoted and separated by commas."
+  (string-join (mapcar (lambda (s) (format "\"%s\"" s)) strings) ", "))
+
+(defun whisper-gt--function-summary (function)
+  "Return the first line of FUNCTION's documentation, or a placeholder."
+  (let ((doc (ignore-errors (documentation function t))))
+    (if (and doc (not (string-empty-p doc)))
+        (car (split-string doc "\n"))
+      "(no documentation)")))
+
+(defun whisper-gt--function-name (function)
+  "Return FUNCTION's name, or \"an anonymous function\"."
+  (if (symbolp function) (symbol-name function) "an anonymous function"))
+
+(defun whisper-gt--listener-state-description ()
+  "Return a sentence saying what the command listener is doing now."
+  (if (not (eq (plist-get whisper-gt--listener :handler)
+               #'whisper-gt--listen-commands-handle))
+      "The command listener is off: M-x whisper-gt-listen-commands starts it."
+    (pcase (plist-get whisper-gt--listener :state)
+      ('dictating "The command listener is dictating.")
+      ('stopping "The command listener is stopping.")
+      (_ "The command listener is listening for commands."))))
+
+(defun whisper-gt--help-text ()
+  "Return the text of the help buffer, from the current options."
+  (let ((keyword (or (car whisper-gt-command-keywords) "KEYWORD")))
+    (string-join
+     (append
+      (list "Spoken commands (whisper-gt)"
+            ""
+            (whisper-gt--listener-state-description)
+            ""
+            (format "Every command starts with a keyword: %s."
+                    (whisper-gt--quoted-list whisper-gt-command-keywords))
+            "Then the command's phrase, then (for some commands) more text, the"
+            "payload.  Case and punctuation do not matter."
+            ""
+            "Commands"
+            "")
+      (if whisper-gt-commands
+          (mapcan (lambda (entry)
+                    (list (format "  %s %s" keyword (string-join (cdr entry) " / "))
+                          (format "      %s: %s"
+                                  (whisper-gt--function-name (car entry))
+                                  (whisper-gt--function-summary (car entry)))))
+                  whisper-gt-commands)
+        (list "  None: set `whisper-gt-commands'."))
+      (list ""
+            "Dictation"
+            ""
+            (format "  %s %s" keyword (string-join whisper-gt-listen-phrases " / "))
+            "      Start dictating at point in the selected window: from then on"
+            "      everything said is inserted there, in the order it was said."
+            (format "  %s %s" keyword (string-join whisper-gt-stop-phrases " / "))
+            "      Stop dictating (the whole utterance must be just this).  The"
+            "      dictated text becomes the region, and commands work again."
+            "  M-x whisper-gt-listen-start-dictating"
+            "  M-x whisper-gt-listen-stop-dictating"
+            "      The same from the keyboard, for when the phrase is not"
+            "      recognized, as in a noisy room."
+            ""
+            "Other"
+            ""
+            (format "  %s %s" keyword (string-join whisper-gt-help-phrases " / "))
+            "  M-x whisper-gt-help"
+            "      This buffer."
+            "  M-x whisper-gt-listen-commands"
+            "      Start the command listener, or stop it (a dictation in progress"
+            "      ends first).  With a prefix argument, warn about everything"
+            "      not understood, including speech without a keyword."
+            ""
+            "Press q to close this buffer."))
+     "\n")))
+
+;;;###autoload
+(defun whisper-gt-help ()
+  "Show the spoken commands and how to dictate, in `whisper-gt-help-buffer-name'.
+The buffer is read-only and made again from the current options each
+time; q closes it and kills it."
+  (interactive)
+  (let ((buffer (get-buffer-create whisper-gt-help-buffer-name)))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (whisper-gt--help-text))
+        (goto-char (point-min)))
+      (unless (derived-mode-p 'whisper-gt-help-mode)
+        (whisper-gt-help-mode)))
+    (pop-to-buffer buffer)))
 
 (provide 'whisper-gt)
 

@@ -26,6 +26,14 @@ the ~/.emacs.d beads).
   appropriate; run `make check-ci` (Emacs 30 and 31, melpazoid) before
   saying a change is done.  Where behaviour depends on the servers, also
   check it live against them.
+- **Every change to the command listener's state machine is documented
+  in the same bead** (the user's instruction of 2026-11-18): a new or
+  renamed state, transition, spoken phrase or `M-x` command for it.
+  Update all of: the diagram and the state table in `readme.org`
+  ("The listener as a state machine"), the text of the help buffer
+  (`whisper-gt--help-text`, shown by `whisper-gt-help`), the summary
+  in `~/.emacs.d/ai/whisper-commands.org` ("The command listener as
+  built"), and the tests that check the help text.
 - **Makefile.common is shared.**  It is a copy of
   `~/.emacs.d/modules/dmg/Makefile.common`, kept identical by
   `../sync-makefile-common.sh`; never edit it here.

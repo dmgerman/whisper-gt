@@ -943,6 +943,73 @@ chunks still transcribing, and the last chunk, are neither inserted nor run."
   (let ((whisper-gt--listener (list :handler #'ignore)))
     (should-error (whisper-gt-listen-stop-dictating) :type 'user-error)))
 
+;;;; Help
+
+(defun whisper-gt-test--documented (_payload)
+  "Do the documented thing.
+Second line."
+  nil)
+
+(ert-deftest whisper-gt-test-help-buffer ()
+  "The help lists the keywords, each command with its documentation, and how
+to start and stop dictating; it is read-only and q kills it."
+  (let ((whisper-gt-command-keywords '("emacs" "emax"))
+        (whisper-gt-commands '((whisper-gt-test--documented "do it" "do this")
+                               (ignore "nothing")))
+        (whisper-gt-listen-phrases '("listen"))
+        (whisper-gt-stop-phrases '("stop"))
+        (whisper-gt-help-phrases '("help"))
+        (whisper-gt--listener nil))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (whisper-gt-help)
+            (should (equal (buffer-name) "*whisper-help*"))
+            (should buffer-read-only)
+            (should (derived-mode-p 'whisper-gt-help-mode))
+            (let ((text (buffer-string)))
+              (should (string-search "\"emacs\", \"emax\"" text))
+              (should (string-search "emacs do it / do this" text))
+              (should (string-search "whisper-gt-test--documented: Do the documented thing." text))
+              (should-not (string-search "Second line" text))
+              (should (string-search "emacs listen" text))
+              (should (string-search "emacs stop" text))
+              (should (string-search "emacs help" text))
+              (should (string-search "The command listener is off" text)))
+            (should-error (insert "x") :type 'buffer-read-only)
+            (should (eq (key-binding "q") #'whisper-gt-help-quit))
+            (whisper-gt-help-quit)
+            (should (null (get-buffer "*whisper-help*"))))
+        (when (get-buffer "*whisper-help*") (kill-buffer "*whisper-help*"))))))
+
+(ert-deftest whisper-gt-test-help-is-made-again ()
+  "Calling help again reuses the buffer with text from the current options."
+  (save-window-excursion
+    (unwind-protect
+        (let ((whisper-gt--listener nil))
+          (let ((whisper-gt-commands '((ignore "phrase alpha"))))
+            (whisper-gt-help))
+          (let ((buffer (get-buffer "*whisper-help*"))
+                (whisper-gt-commands '((ignore "phrase bravo"))))
+            (whisper-gt-help)
+            (should (eq (current-buffer) buffer))
+            (should (string-search "phrase bravo" (buffer-string)))
+            (should-not (string-search "phrase alpha" (buffer-string)))))
+      (when (get-buffer "*whisper-help*") (kill-buffer "*whisper-help*")))))
+
+(ert-deftest whisper-gt-test-help-spoken ()
+  "KEYWORD help in the command state shows the help, from a timer."
+  (whisper-gt-test-with-listener
+    (let ((whisper-gt-help-phrases '("help"))
+          (scheduled nil))
+      (cl-letf (((symbol-function 'run-at-time)
+                 (lambda (_time _repeat function &rest _args)
+                   (push function scheduled))))
+        (whisper-gt-test--chunk "/c1.wav" t)
+        (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, help." nil))
+      (should (equal scheduled '(whisper-gt-help)))
+      (should (null whisper-gt-test--ran)))))
+
 ;;;; Mode-line indicator
 
 (ert-deftest whisper-gt-test-mode-line-indicator ()
