@@ -61,6 +61,83 @@ VAD model, freshly started, has been seen to crash when its first
 request asks for the VAD on audio without speech; whisper-gt does not
 start the server, so warm it up first.
 
+* Spoken commands
+
+=M-x whisper-gt-listen-commands= starts the command listener; running it
+again stops it.  While it runs, each stretch of speech (an /utterance/,
+one chunk of the recording server) is transcribed and handled according
+to the listener's state.  A command is KEYWORD COMMAND [PAYLOAD]: a word
+of =whisper-gt-command-keywords= (default "computer"), a phrase of
+=whisper-gt-commands=, and the rest of the utterance, passed to the
+command's function.
+
+#+begin_src emacs-lisp
+(setq whisper-gt-command-keywords '("computer")
+      whisper-gt-commands
+      '((my-show-payload "message")          ; "computer message hello"
+        (my-capture "quick to do" "quick todo")))
+#+end_src
+
+** The listener as a state machine
+
+#+begin_example
+                 M-x whisper-gt-listen-commands
+      off ─────────────────────────────────────▶ command   ⟲ KEYWORD COMMAND [PAYLOAD]: run it
+       ▲                                         │     ▲     ⟲ anything else: dropped
+       │                         "KEYWORD listen"│     │"KEYWORD stop"
+       │                 M-x ...-start-dictating │     │M-x ...-stop-dictating
+       │                                         ▼     │
+       │                                        dictating  ⟲ anything else: inserted
+       │                                         │
+       │      M-x whisper-gt-listen-commands     │ (also from command;
+       │                                         ▼  a dictation is ended first)
+       └──────────── recording_stopped ─────── stopping    ⟲ anything: dropped
+                     and every chunk handled
+#+end_example
+
+⟲: an utterance that does not change the state.
+
+| State       | An utterance that is ...                    | ... is                                                                 |
+|-------------+---------------------------------------------+------------------------------------------------------------------------|
+| =off=       |                                             | not recorded: no listener runs                                         |
+| =command=   | KEYWORD + a phrase of =whisper-gt-listen-phrases= | the change to =dictating=, at point of the selected window        |
+|             | KEYWORD COMMAND [PAYLOAD]                   | run: the command's function is called with the payload                 |
+|             | anything else                               | dropped, with a warning as =whisper-gt-command-warnings= says          |
+| =dictating= | KEYWORD + a phrase of =whisper-gt-stop-phrases= | the change to =command=; the dictated text becomes the region      |
+|             | anything else                               | inserted, as =whisper-gt-transcribe= inserts it                        |
+| =stopping=  | anything                                    | dropped: the listener is stopping                                      |
+
+- *Transitions by voice* compare the whole utterance with the keyword
+  and the phrase, without case or punctuation: "Computer, listen."
+  changes the state to =dictating=, "Computer, listen to this" does not.
+- *Transitions by command* (=M-x whisper-gt-listen-start-dictating=,
+  =M-x whisper-gt-listen-stop-dictating=) are for when the spoken
+  phrase is not recognized, as in a noisy room.  They also drop the
+  utterances said before the switch whose transcription has not been
+  handled yet.
+- *Order.*  Utterances are handled in the order they were said, even
+  when their transcriptions arrive in another order, so each one is
+  handled in the state that the previous utterance set.
+- *Stopping.*  =M-x whisper-gt-listen-commands= while the listener runs
+  ends a dictation in progress, changes the state to =stopping= and stops the
+  recording.  The listener is =off= once the recording server has
+  confirmed and every chunk has been handled; nothing said after the
+  stop runs or is inserted.
+- *Requests.*  In =command= each chunk is sent for plain text with
+  =whisper-gt-command-prompt=, the fastest request; in =dictating=, for
+  segments, for the layout of dictation.  The request is chosen when
+  the chunk is sent.  The recording settings are fixed for the whole
+  recording: chunks are cut after =whisper-gt-command-silence-threshold=
+  seconds of silence in both states.
+- *Mode line.*  With =whisper-gt-indicator-mode=, =command= shows
+  =whisper-gt-mode-line-listening= (🎤) and =dictating= shows
+  =whisper-gt-mode-line-dictating= (🎤 ✍) at the left of the mode line.
+  While dictating, the inserted text is shown as described under
+  Dictation.
+
+=M-x whisper-gt-processor-test= runs the same listener with no states: it
+shows each utterance's text and how long its transcription took.
+
 * Functions
 
 - =whisper-gt-connect=, =whisper-gt-disconnect=,

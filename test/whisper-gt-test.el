@@ -842,7 +842,7 @@ with the indicator; it is removed when the dictation ends."
       (should (equal (buffer-string) "Some text."))
       (should mark-active))))
 
-(ert-deftest whisper-gt-test-listener-stop-goes-idle ()
+(ert-deftest whisper-gt-test-listener-stop-goes-to-stopping ()
   "Stopping the listener ends the dictation at once, then ignores the rest:
 chunks still transcribing, and the last chunk, are neither inserted nor run."
   (whisper-gt-test-with-listener
@@ -856,7 +856,7 @@ chunks still transcribing, and the last chunk, are neither inserted nor run."
       (whisper-gt-test--chunk "/c3.wav" t)
       (whisper-gt-listen-commands)
       ;; The dictation ends before the recording does.
-      (should (eq (plist-get whisper-gt--listener :state) 'idle))
+      (should (eq (plist-get whisper-gt--listener :state) 'stopping))
       (should (null (whisper-gt-test--insertion-overlays)))
       (should mark-active)
       (should-error (whisper-gt-listen-start-dictating) :type 'user-error)
@@ -870,19 +870,19 @@ chunks still transcribing, and the last chunk, are neither inserted nor run."
       (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
       (should (null whisper-gt--listener)))))
 
-(ert-deftest whisper-gt-test-listener-stop-ignores-commands-in-flight ()
+(ert-deftest whisper-gt-test-listener-stop-ignores-unhandled-commands ()
   "A command still transcribing when the listener stops does not run."
   (whisper-gt-test-with-listener
     (whisper-gt-test--chunk "/c1.wav" t)
     (whisper-gt-listen-commands)
-    (should (eq (plist-get whisper-gt--listener :state) 'idle))
+    (should (eq (plist-get whisper-gt--listener :state) 'stopping))
     (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, down." nil)
     (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
     (should (null whisper-gt-test--ran))
     (should (null whisper-gt--listener))))
 
 (ert-deftest whisper-gt-test-listen-state-switched-by-hand ()
-  "The state commands start and stop dictating; chunks in flight are dropped."
+  "The state commands start and stop dictating; chunks not yet handled are dropped."
   (whisper-gt-test-with-listener
     (with-temp-buffer
       (set-window-buffer (selected-window) (current-buffer))

@@ -503,8 +503,8 @@ A plist:
   :count     how many chunks have been announced;
   :next      the number of the next chunk to hand to :handler;
   :pending   an alist (NUMBER . RESULT-OR-NIL) of results not handled yet;
-  :state     `command', `dictating' or `idle' (the command listener;
-             `idle' once it is stopping: results are ignored);
+  :state     `command', `dictating' or `stopping' (the command listener;
+             in `stopping' results are ignored);
   :warnings  the command listener's `whisper-gt-command-warnings';
   :start, :marker, :last-text  where dictated text goes, while dictating;
   :overlay   shows that text, while dictating.
@@ -1237,7 +1237,7 @@ pause in the middle of a sentence does not break it."
   "Handle RESULT, one utterance, in the command listener's current state."
   (let ((text (plist-get result :text)))
     (pcase (plist-get whisper-gt--listener :state)
-      ('idle nil)
+      ('stopping nil)
       ('dictating
        (if (whisper-gt--keyword-phrase-p text whisper-gt-stop-phrases)
            (whisper-gt--listener-dictation-end)
@@ -1269,28 +1269,28 @@ those without a keyword."
   (let ((starting (null whisper-gt--listener)))
     (when (and (eq (plist-get whisper-gt--listener :handler) #'whisper-gt--listen-commands-handle)
                (not (plist-get whisper-gt--listener :stopping)))
-      (whisper-gt--listen-commands-idle))
+      (whisper-gt--listen-commands-stopping))
     (whisper-gt--listener-toggle "command listener" #'whisper-gt--listen-commands-handle)
     (when (and starting whisper-gt--listener)
       (setq whisper-gt--listener
             (whisper-gt--plist-with whisper-gt--listener
                                     :warnings (if warn-all 'all whisper-gt-command-warnings))))))
 
-(defun whisper-gt--listen-commands-idle ()
-  "Put the command listener in the `idle' state, ending any dictation first."
+(defun whisper-gt--listen-commands-stopping ()
+  "Put the command listener in the `stopping' state, ending any dictation first."
   (when (eq (plist-get whisper-gt--listener :state) 'dictating)
-    (whisper-gt--listener-skip-in-flight)
+    (whisper-gt--listener-skip-unhandled)
     (whisper-gt--listener-dictation-end))
-  (setq whisper-gt--listener (whisper-gt--plist-with whisper-gt--listener :state 'idle)))
+  (setq whisper-gt--listener (whisper-gt--plist-with whisper-gt--listener :state 'stopping)))
 
 (defun whisper-gt--command-listener-check ()
   "Signal a `user-error' unless the command listener is running."
   (unless (eq (plist-get whisper-gt--listener :handler) #'whisper-gt--listen-commands-handle)
     (user-error "Whisper: the command listener is not running (M-x whisper-gt-listen-commands)"))
-  (when (eq (plist-get whisper-gt--listener :state) 'idle)
+  (when (eq (plist-get whisper-gt--listener :state) 'stopping)
     (user-error "Whisper: the command listener is stopping")))
 
-(defun whisper-gt--listener-skip-in-flight ()
+(defun whisper-gt--listener-skip-unhandled ()
   "Drop the chunks announced but not handled yet.
 They were said before the state was switched by hand."
   (setq whisper-gt--listener
@@ -1307,7 +1307,7 @@ Chunks said before this command and not handled yet are dropped."
   (whisper-gt--command-listener-check)
   (if (eq (plist-get whisper-gt--listener :state) 'dictating)
       (message "Whisper: already dictating")
-    (whisper-gt--listener-skip-in-flight)
+    (whisper-gt--listener-skip-unhandled)
     (whisper-gt--listener-dictation-begin)))
 
 ;;;###autoload
@@ -1320,7 +1320,7 @@ neither inserted nor run as commands."
   (whisper-gt--command-listener-check)
   (if (not (eq (plist-get whisper-gt--listener :state) 'dictating))
       (message "Whisper: not dictating")
-    (whisper-gt--listener-skip-in-flight)
+    (whisper-gt--listener-skip-unhandled)
     (whisper-gt--listener-dictation-end)))
 
 (provide 'whisper-gt)
