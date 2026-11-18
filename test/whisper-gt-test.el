@@ -652,6 +652,55 @@ That holds even when point was moved and text typed before it."
           (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
           (should (null whisper-gt--listener)))))))
 
+;;;; Mode-line indicator
+
+(ert-deftest whisper-gt-test-mode-line-indicator ()
+  (let ((whisper-gt-mode-line-listening "MIC "))
+    (let ((whisper-gt--listener nil))
+      (should (null (whisper-gt--mode-line-indicator))))
+    (let ((whisper-gt--listener (list :name "command listener")))
+      (let ((text (whisper-gt--mode-line-indicator)))
+        ;; The icon is tinted; the space after it is not.
+        (should (equal text "MIC  "))
+        (should (eq (get-text-property 0 'face text) 'whisper-gt-mode-line-listening))
+        (should (null (get-text-property 4 'face text)))
+        (should (equal (get-text-property 0 'help-echo text)
+                       "whisper-gt: command listener listening"))))))
+
+(ert-deftest whisper-gt-test-listening-face-follows-the-theme ()
+  "The listening face takes its colour from `error', inverted."
+  (should (eq (face-attribute 'whisper-gt-mode-line-listening :inherit) 'error))
+  (should (eq (face-attribute 'whisper-gt-mode-line-listening :inverse-video) t)))
+
+(ert-deftest whisper-gt-test-indicator-mode-adds-and-removes-one-entry ()
+  (let ((saved (default-value 'mode-line-format)))
+    (unwind-protect
+        (progn
+          (setq-default mode-line-format '("%e" mode-line-buffer-identification))
+          (whisper-gt-indicator-mode 1)
+          (should (equal (default-value 'mode-line-format)
+                         (list whisper-gt--mode-line-entry "%e" 'mode-line-buffer-identification)))
+          ;; Turning it on again does not add a second entry.
+          (whisper-gt-indicator-mode 1)
+          (should (= 1 (seq-count (lambda (e) (equal e whisper-gt--mode-line-entry))
+                                  (default-value 'mode-line-format))))
+          (whisper-gt-indicator-mode -1)
+          (should (equal (default-value 'mode-line-format)
+                         '("%e" mode-line-buffer-identification))))
+      (whisper-gt-indicator-mode -1)
+      (setq-default mode-line-format saved))))
+
+(ert-deftest whisper-gt-test-indicator-follows-the-listener ()
+  "The indicator shows from the start of listening until it ends."
+  (whisper-gt-test-with-servers
+    (whisper-gt-test-with-messages
+      (should (null (whisper-gt--mode-line-indicator)))
+      (whisper-gt-listen-commands)
+      (should (whisper-gt--mode-line-indicator))
+      (whisper-gt-listen-commands)
+      (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+      (should (null (whisper-gt--mode-line-indicator))))))
+
 ;;;; Connecting
 
 (ert-deftest whisper-gt-test-connect-reports-a-server-that-does-not-answer ()

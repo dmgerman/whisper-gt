@@ -777,7 +777,8 @@ VAD, with `whisper-gt-command-prompt'; with
 (defun whisper-gt--listener-finish ()
   "End the listening session: stop listening to the server's events."
   (remove-hook 'whisper-gt-event-functions #'whisper-gt--listener-event)
-  (setq whisper-gt--listener nil))
+  (setq whisper-gt--listener nil)
+  (force-mode-line-update t))
 
 (defun whisper-gt--listener-event (event)
   "Pass the text of each chunk with speech in EVENT to the session's handler."
@@ -815,6 +816,7 @@ transcription took.  Only one session or dictation runs at a time."
      ((null running)
       (whisper-gt-connect)
       (setq whisper-gt--listener (list :name name :handler handler :stopping nil))
+      (force-mode-line-update t)
       (add-hook 'whisper-gt-event-functions #'whisper-gt--listener-event)
       (condition-case err
           (whisper-gt-recording-start (whisper-gt--command-recording-settings))
@@ -841,6 +843,52 @@ progress.  See `whisper-gt-command-silence-threshold',
   (whisper-gt--listener-toggle
    "processor test"
    (lambda (text seconds) (message "%s (whisper %.2f s)" text seconds))))
+
+;;;; Mode-line indicator
+
+(defcustom whisper-gt-mode-line-listening " 🎤 "
+  "Text at the left of the mode line while whisper-gt is listening.
+Shown by `whisper-gt-indicator-mode' while the command listener or the
+processor test runs, in the face `whisper-gt-mode-line-listening'."
+  :type 'string
+  :group 'whisper-gt)
+
+(defface whisper-gt-mode-line-listening
+  '((t :inherit error :inverse-video t))
+  "Face of the microphone in the mode line while whisper-gt is listening.
+By default the colour of the face `error', which every theme sets to
+stand out, becomes the background, so the tint follows the theme."
+  :group 'whisper-gt)
+
+(defconst whisper-gt--mode-line-entry '(:eval (whisper-gt--mode-line-indicator))
+  "The entry `whisper-gt-indicator-mode' puts in `mode-line-format'.")
+
+(defun whisper-gt--mode-line-indicator ()
+  "Return the mode-line text for the listening session, or nil."
+  (when whisper-gt--listener
+    (concat (propertize whisper-gt-mode-line-listening
+                        'face 'whisper-gt-mode-line-listening
+                        'help-echo (format "whisper-gt: %s listening"
+                                           (plist-get whisper-gt--listener :name)))
+            " ")))
+
+;;;###autoload
+(define-minor-mode whisper-gt-indicator-mode
+  "Show a microphone at the left of the mode line while whisper-gt listens.
+The text is `whisper-gt-mode-line-listening'.  The mode adds one entry
+at the front of the default value of `mode-line-format', so it shows in
+every buffer that uses the default mode line; turning the mode off
+removes the entry."
+  :global t
+  :group 'whisper-gt
+  (let ((format (default-value 'mode-line-format)))
+    (setq-default mode-line-format
+                  (if whisper-gt-indicator-mode
+                      (if (member whisper-gt--mode-line-entry format)
+                          format
+                        (cons whisper-gt--mode-line-entry format))
+                    (remove whisper-gt--mode-line-entry format))))
+  (force-mode-line-update t))
 
 ;;;; Commands
 
