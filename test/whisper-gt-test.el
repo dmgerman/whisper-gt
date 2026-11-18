@@ -249,7 +249,7 @@ calls its callback."
          (requests '())
          (stops 0)
          (whisper-gt--dictation nil)
-         (whisper-gt--processor-test nil)
+         (whisper-gt--listener nil)
          (whisper-gt-event-functions '()))
      (cl-letf (((symbol-function 'whisper-gt-connect) #'ignore)
                ((symbol-function 'whisper-gt-recording-start) #'ignore)
@@ -515,15 +515,15 @@ That holds even when point was moved and text typed before it."
             (whisper-gt-processor-test)))
         (should (equal sent '((drop_silence . t) (silence_threshold . 0.5)
                               (keep_full_recording . :json-false))))
-        (should whisper-gt--processor-test)
-        (should (memq #'whisper-gt--processor-test-event whisper-gt-event-functions))
+        (should whisper-gt--listener)
+        (should (memq #'whisper-gt--listener-event whisper-gt-event-functions))
         (whisper-gt-processor-test)
         (should (= stops 1))
         (whisper-gt-processor-test)
         (should (= stops 1))
         (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
-        (should (null whisper-gt--processor-test))
-        (should-not (memq #'whisper-gt--processor-test-event whisper-gt-event-functions))))))
+        (should (null whisper-gt--listener))
+        (should-not (memq #'whisper-gt--listener-event whisper-gt-event-functions))))))
 
 (ert-deftest whisper-gt-test-processor-test-and-dictation-exclude-each-other ()
   (whisper-gt-test-with-servers
@@ -534,6 +534,123 @@ That holds even when point was moved and text typed before it."
       (whisper-gt-processor-test)
       (should-error (whisper-gt-transcribe) :type 'user-error)
       (should-error (whisper-gt-transcribe-timestamped) :type 'user-error))))
+
+;;;; Commands
+
+(defvar whisper-gt-test--ran nil
+  "The commands run by the test command table, most recent first.")
+
+(defmacro whisper-gt-test-with-commands (&rest body)
+  "Run BODY with a test keyword list and command table."
+  (declare (indent 0) (debug t))
+  `(let ((whisper-gt-command-keywords '("computer" "okay"))
+         (whisper-gt-commands
+          (list (cons (lambda (p) (push (list 'next-line p) whisper-gt-test--ran))
+                      '("next line" "down"))
+                (cons (lambda (p) (push (list 'search p) whisper-gt-test--ran))
+                      '("search"))
+                (cons (lambda (p) (push (list 'search-buffer p) whisper-gt-test--ran))
+                      '("search buffer"))
+                (cons (lambda (_p) (error "Boom"))
+                      '("explode"))))
+         (whisper-gt--command-retry nil)
+         (whisper-gt-test--ran nil))
+     ;; Commands run from a timer: run them as soon as they are scheduled.
+     (cl-letf (((symbol-function 'run-at-time)
+                (lambda (_time _repeat function &rest args) (apply function args))))
+       ,@body)))
+
+(ert-deftest whisper-gt-test-command-parse ()
+  (whisper-gt-test-with-commands
+    (should (eq (plist-get (whisper-gt-command-parse "") :status) 'empty))
+    (should (eq (plist-get (whisper-gt-command-parse "Hello there.") :status) 'no-keyword))
+    (should (eq (plist-get (whisper-gt-command-parse "Computer.") :status) 'no-command))
+    (let ((parse (whisper-gt-command-parse "Computer, next line.")))
+      (should (eq (plist-get parse :status) 'command))
+      (should (equal (plist-get parse :payload) ""))
+      (should (= (plist-get parse :length) 2)))
+    (let ((parse (whisper-gt-command-parse "Okay, search Foo Bar.")))
+      (should (equal (plist-get parse :payload) "Foo Bar"))
+      (should (= (plist-get parse :length) 1)))
+    ;; The longest phrase wins.
+    (let ((parse (whisper-gt-command-parse "computer search buffer Hello")))
+      (should (= (plist-get parse :length) 2))
+      (should (equal (plist-get parse :payload) "Hello")))
+    (let ((parse (whisper-gt-command-parse "computer srch foo")))
+      (should (eq (plist-get parse :status) 'unknown))
+      (should (equal (mapcar #'cdr (plist-get parse :words)) '("srch" "foo"))))))
+
+(ert-deftest whisper-gt-test-command-dispatch ()
+  (whisper-gt-test-with-commands
+    (whisper-gt-test-with-messages
+      (whisper-gt-command-dispatch "Computer, search Foo Bar.")
+      (whisper-gt-command-dispatch "OK... no keyword here")
+      (should (string-prefix-p "Whisper: not a command (no keyword)" (car messages)))
+      (whisper-gt-command-dispatch "okay down")
+      (should (equal whisper-gt-test--ran '((next-line "") (search "Foo Bar")))))))
+
+(ert-deftest whisper-gt-test-command-retry-uses-the-unrecognized-words ()
+  "An unknown command's words go to the next command said without a payload."
+  (whisper-gt-test-with-commands
+    (whisper-gt-test-with-messages
+      (whisper-gt-command-dispatch "Computer, srch foo.")
+      ;; The warning shows the whole text, as Whisper wrote it.
+      (should (string-prefix-p "Whisper: unknown command: Computer, srch foo. (" (car messages)))
+      (should (null whisper-gt-test--ran))
+      (whisper-gt-command-dispatch "Computer, search.")
+      (should (equal (car whisper-gt-test--ran) '(search "foo")))
+      ;; Used once.
+      (whisper-gt-command-dispatch "Computer, search.")
+      (should (equal (car whisper-gt-test--ran) '(search ""))))))
+
+(ert-deftest whisper-gt-test-command-retry-strips-the-phrase-length ()
+  (whisper-gt-test-with-commands
+    (whisper-gt-test-with-messages
+      (whisper-gt-command-dispatch "computer serch bufer Hello world")
+      (whisper-gt-command-dispatch "computer search buffer")
+      (should (equal (car whisper-gt-test--ran) '(search-buffer "Hello world"))))))
+
+(ert-deftest whisper-gt-test-command-retry-not-used-with-a-payload ()
+  (whisper-gt-test-with-commands
+    (whisper-gt-test-with-messages
+      (whisper-gt-command-dispatch "computer srch foo")
+      (whisper-gt-command-dispatch "computer search bar")
+      (should (equal (car whisper-gt-test--ran) '(search "bar")))
+      (should (null whisper-gt--command-retry)))))
+
+(ert-deftest whisper-gt-test-command-runs-from-a-timer ()
+  "The command is scheduled, not called inside the dispatch."
+  (let ((whisper-gt-command-keywords '("emacs"))
+        (whisper-gt-commands (list (cons #'ignore '("message"))))
+        (whisper-gt--command-retry nil)
+        (scheduled nil))
+    (cl-letf (((symbol-function 'run-at-time)
+               (lambda (time repeat function &rest args)
+                 (setq scheduled (list time repeat function args)))))
+      (whisper-gt-command-dispatch "Emacs, message hi.")
+      (should (equal scheduled (list 0 nil #'whisper-gt--command-run '(ignore "hi")))))))
+
+(ert-deftest whisper-gt-test-command-failure-is-reported ()
+  (whisper-gt-test-with-commands
+    (whisper-gt-test-with-messages
+      (whisper-gt-command-dispatch "computer explode")
+      (should (string-match-p "failed: Boom" (car messages))))))
+
+(ert-deftest whisper-gt-test-listen-commands-dispatches-each-utterance ()
+  (whisper-gt-test-with-servers
+    (whisper-gt-test-with-commands
+      (whisper-gt-test-with-messages
+        (let ((whisper-gt-command-delete-chunks nil))
+          (whisper-gt-listen-commands)
+          (should (equal (plist-get whisper-gt--listener :name) "command listener"))
+          (should-error (whisper-gt-processor-test) :type 'user-error)
+          (whisper-gt-test--chunk "/c1.wav" t 1.0)
+          (funcall (cdr (assoc "/c1.wav" callbacks)) "Computer, next line." nil)
+          (should (equal whisper-gt-test--ran '((next-line ""))))
+          (whisper-gt-listen-commands)
+          (should (= stops 1))
+          (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+          (should (null whisper-gt--listener)))))))
 
 ;;;; Connecting
 

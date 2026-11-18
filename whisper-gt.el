@@ -493,9 +493,11 @@ which makes Whisper more likely to write those words.  Nil sends none."
   :type 'boolean
   :group 'whisper-gt)
 
-(defvar whisper-gt--processor-test nil
-  "The processor test in progress, or nil.
-A plist: :stopping is non-nil once it has been asked to stop.")
+(defvar whisper-gt--listener nil
+  "The listening session in progress (processor test or commands), or nil.
+A plist: :name, shown in messages; :handler, called with the text of
+each utterance and the seconds its transcription took; :stopping,
+non-nil once it has been asked to stop.")
 
 (defvar whisper-gt--dictation nil
   "The dictation in progress, or nil.
@@ -679,8 +681,9 @@ the start of the recording, needed only for `timestamped'."
 MODE is `plain' or `timestamped'.  A dictation in progress is stopped
 whichever command started it."
   (cond
-   ((and (null whisper-gt--dictation) whisper-gt--processor-test)
-    (user-error "Whisper: the processor test is running; stop it first"))
+   ((and (null whisper-gt--dictation) whisper-gt--listener)
+    (user-error "Whisper: the %s is running; stop it first"
+                (plist-get whisper-gt--listener :name)))
    ((null whisper-gt--dictation)
     (whisper-gt-connect)
     (setq whisper-gt--dictation
@@ -744,12 +747,7 @@ already inserted stays."
     (whisper-gt--dictation-finish)
     (message "Whisper: dictation aborted")))
 
-;;;; Processor test
-
-(defun whisper-gt--processor-test-finish ()
-  "End the processor test: stop listening to the server's events."
-  (remove-hook 'whisper-gt-event-functions #'whisper-gt--processor-test-event)
-  (setq whisper-gt--processor-test nil))
+;;;; Listening: each utterance goes to a handler
 
 (defun whisper-gt--command-recording-settings ()
   "Return the start_recording settings of command mode.
@@ -776,27 +774,59 @@ VAD, with `whisper-gt-command-prompt'; with
      nil nil
      (and whisper-gt-command-prompt `(("prompt" . ,whisper-gt-command-prompt))))))
 
-(defun whisper-gt--processor-test-event (event)
-  "Show the text of each chunk with speech in EVENT, for the processor test."
-  (let ((test whisper-gt--processor-test))
-    (when test
+(defun whisper-gt--listener-finish ()
+  "End the listening session: stop listening to the server's events."
+  (remove-hook 'whisper-gt-event-functions #'whisper-gt--listener-event)
+  (setq whisper-gt--listener nil))
+
+(defun whisper-gt--listener-event (event)
+  "Pass the text of each chunk with speech in EVENT to the session's handler."
+  (let ((listener whisper-gt--listener))
+    (when listener
       (pcase (plist-get event :type)
         ("chunk_ready"
-         ;; An answer that arrives after the recording stopped is still shown.
+         ;; An answer that arrives after the recording stopped is still handled.
          (when (plist-get event :speech)
-           (whisper-gt--command-transcribe
-            (plist-get event :audio_file)
-            (lambda (text error seconds)
-              (cond
-               (error (message "Whisper: %s" error))
-               ((and text (not (string-empty-p text)))
-                (message "%s (whisper %.2f s)" text seconds)))))))
+           (let ((handler (plist-get listener :handler)))
+             (whisper-gt--command-transcribe
+              (plist-get event :audio_file)
+              (lambda (text error seconds)
+                (cond
+                 (error (message "Whisper: %s" error))
+                 ((and text (not (string-empty-p text)))
+                  (funcall handler text seconds))))))))
         ("recording_stopped"
-         (whisper-gt--processor-test-finish)
-         (message "Whisper: processor test stopped"))
+         (whisper-gt--listener-finish)
+         (message "Whisper: %s stopped" (plist-get listener :name)))
         ("error"
          (message "Whisper: the recording server reported: %s"
                   (plist-get event :error)))))))
+
+(defun whisper-gt--listener-toggle (name handler)
+  "Start a listening session called NAME with HANDLER, or stop it.
+HANDLER is called with the text of each utterance and the seconds its
+transcription took.  Only one session or dictation runs at a time."
+  (let ((running (and whisper-gt--listener (plist-get whisper-gt--listener :name))))
+    (cond
+     (whisper-gt--dictation
+      (user-error "Whisper: a dictation is in progress"))
+     ((and running (not (equal running name)))
+      (user-error "Whisper: the %s is running; stop it first" running))
+     ((null running)
+      (whisper-gt-connect)
+      (setq whisper-gt--listener (list :name name :handler handler :stopping nil))
+      (add-hook 'whisper-gt-event-functions #'whisper-gt--listener-event)
+      (condition-case err
+          (whisper-gt-recording-start (whisper-gt--command-recording-settings))
+        (error (whisper-gt--listener-finish)
+               (signal (car err) (cdr err))))
+      (message "Whisper: %s listening; run the same command again to stop" name))
+     ((plist-get whisper-gt--listener :stopping)
+      (message "Whisper: the %s is stopping" name))
+     (t
+      (setq whisper-gt--listener (whisper-gt--plist-with whisper-gt--listener :stopping t))
+      (whisper-gt-recording-stop)
+      (message "Whisper: stopping the %s" name)))))
 
 ;;;###autoload
 (defun whisper-gt-processor-test ()
@@ -804,29 +834,144 @@ VAD, with `whisper-gt-command-prompt'; with
 While it runs, every chunk with speech is transcribed as in command
 mode and its text shown with `message', followed by the seconds the
 transcription took.  It runs until this command is called again.  It
-is a test of using each chunk as one command; it cannot run while a
-dictation is in progress.  See `whisper-gt-command-silence-threshold',
+cannot run while a dictation or another listening session is in
+progress.  See `whisper-gt-command-silence-threshold',
 `whisper-gt-command-prompt' and `whisper-gt-command-delete-chunks'."
   (interactive)
-  (cond
-   (whisper-gt--dictation
-    (user-error "Whisper: a dictation is in progress"))
-   ((null whisper-gt--processor-test)
-    (whisper-gt-connect)
-    (setq whisper-gt--processor-test (list :stopping nil))
-    (add-hook 'whisper-gt-event-functions #'whisper-gt--processor-test-event)
-    (condition-case err
-        (whisper-gt-recording-start (whisper-gt--command-recording-settings))
-      (error (whisper-gt--processor-test-finish)
-             (signal (car err) (cdr err))))
-    (message "Whisper: processor test listening; M-x whisper-gt-processor-test to stop"))
-   ((plist-get whisper-gt--processor-test :stopping)
-    (message "Whisper: the processor test is stopping"))
-   (t
-    (setq whisper-gt--processor-test
-          (whisper-gt--plist-with whisper-gt--processor-test :stopping t))
-    (whisper-gt-recording-stop)
-    (message "Whisper: stopping the processor test"))))
+  (whisper-gt--listener-toggle
+   "processor test"
+   (lambda (text seconds) (message "%s (whisper %.2f s)" text seconds))))
+
+;;;; Commands
+
+(defcustom whisper-gt-command-keywords '("computer")
+  "Words that start a spoken command; any of them can be used.
+An utterance is KEYWORD COMMAND [PAYLOAD].  Several keywords help when
+Whisper writes one of them differently.  They are compared without
+case or punctuation."
+  :type '(repeat string)
+  :group 'whisper-gt)
+
+(defcustom whisper-gt-commands nil
+  "The spoken commands: a list of (FUNCTION PHRASE...).
+FUNCTION is called with one argument, the payload: the text said after
+the phrase, a string, possibly empty.  Each PHRASE is one or more words
+that select FUNCTION; when several phrases match, the longest wins.
+Phrases are compared without case or punctuation."
+  :type '(repeat (cons function (repeat string)))
+  :group 'whisper-gt)
+
+(defvar whisper-gt--command-retry nil
+  "The words after the keyword of the last unrecognized command, or nil.
+A list of the words as Whisper wrote them; see
+`whisper-gt-command-dispatch'.")
+
+(defun whisper-gt--words (text)
+  "Return the words of TEXT as a list of (NORMALIZED . ORIGINAL).
+NORMALIZED is the word in lowercase without punctuation; words that are
+only punctuation are left out."
+  (seq-remove
+   (lambda (word) (string-empty-p (car word)))
+   (mapcar (lambda (original)
+             (cons (replace-regexp-in-string "[^[:alnum:]'-]" "" (downcase original))
+                   original))
+           (split-string text))))
+
+(defun whisper-gt--command-match (words)
+  "Return (FUNCTION . LENGTH) for the longest phrase that starts WORDS, or nil.
+WORDS are normalized words; LENGTH is the number of words of the phrase."
+  (car (sort (seq-mapcat
+              (lambda (entry)
+                (seq-keep
+                 (lambda (phrase)
+                   (let ((phrase-words (mapcar #'car (whisper-gt--words phrase))))
+                     (and phrase-words
+                          (equal phrase-words (seq-take words (length phrase-words)))
+                          (cons (car entry) (length phrase-words)))))
+                 (cdr entry)))
+              whisper-gt-commands)
+             (lambda (a b) (> (cdr a) (cdr b))))))
+
+(defun whisper-gt--payload (words)
+  "Return WORDS, (NORMALIZED . ORIGINAL) pairs, as a payload string.
+The original words are joined by spaces, without the punctuation
+Whisper puts at the end of a sentence."
+  (replace-regexp-in-string "[.,!?。、！？]+\\'" ""
+                            (string-join (mapcar #'cdr words) " ")))
+
+(defun whisper-gt-command-parse (text)
+  "Parse TEXT, one utterance, as KEYWORD COMMAND [PAYLOAD].
+Return a plist whose :status is one of
+  `empty'       TEXT has no words;
+  `no-keyword'  the first word is not in `whisper-gt-command-keywords';
+  `no-command'  the keyword is alone;
+  `unknown'     no phrase of `whisper-gt-commands' follows the keyword;
+                :words are the words after it, (NORMALIZED . ORIGINAL);
+  `command'     :function is the command, :length the number of words
+                of its phrase, :payload the text after it."
+  (let ((words (whisper-gt--words text))
+        (keywords (mapcar (lambda (k) (car (car (whisper-gt--words k))))
+                          whisper-gt-command-keywords)))
+    (cond
+     ((null words) (list :status 'empty))
+     ((not (member (car (car words)) keywords)) (list :status 'no-keyword))
+     ((null (cdr words)) (list :status 'no-command))
+     (t
+      (let ((match (whisper-gt--command-match (mapcar #'car (cdr words)))))
+        (if (null match)
+            (list :status 'unknown :words (cdr words))
+          (list :status 'command :function (car match) :length (cdr match)
+                :payload (whisper-gt--payload (nthcdr (cdr match) (cdr words))))))))))
+
+(defun whisper-gt-command-dispatch (text)
+  "Run the command spoken in TEXT, or warn that there is none.
+When the command is not recognized, the words after the keyword are
+remembered: the next command said without a payload gets them, less as
+many leading words as its phrase has (so \"computer srch foo\" then
+\"computer search\" runs search with \"foo\").  They are used once.
+The command runs from a timer, as soon as Emacs is idle, so that it can
+prompt and be interrupted like any other command."
+  (let ((parse (whisper-gt-command-parse text)))
+    (pcase (plist-get parse :status)
+      ('empty nil)
+      ('no-keyword
+       (message "Whisper: not a command (no keyword): %s" text))
+      ('no-command
+       (message "Whisper: a keyword without a command: %s" text))
+      ('unknown
+       (setq whisper-gt--command-retry (plist-get parse :words))
+       (message "Whisper: unknown command: %s (say the keyword and a command to use its words)"
+                text))
+      ('command
+       (let* ((payload (plist-get parse :payload))
+              (retry whisper-gt--command-retry)
+              (payload (if (and (string-empty-p payload) retry)
+                           (whisper-gt--payload (nthcdr (plist-get parse :length) retry))
+                         payload)))
+         (setq whisper-gt--command-retry nil)
+         ;; Run from a timer, not from the transcription's process sentinel:
+         ;; there `inhibit-quit' is t, so a command that prompts could not be
+         ;; interrupted with C-g.
+         (run-at-time 0 nil #'whisper-gt--command-run
+                      (plist-get parse :function) payload))))))
+
+(defun whisper-gt--command-run (function payload)
+  "Call FUNCTION with PAYLOAD, reporting an error instead of signalling it."
+  (condition-case err
+      (funcall function payload)
+    (error (message "Whisper: %s failed: %s" function (error-message-string err)))))
+
+;;;###autoload
+(defun whisper-gt-listen-commands ()
+  "Start listening for spoken commands, or stop.
+Each utterance is KEYWORD COMMAND [PAYLOAD], see
+`whisper-gt-command-keywords' and `whisper-gt-commands'; it is run by
+`whisper-gt-command-dispatch' in the window selected when its
+transcription arrives.  It runs until this command is called again."
+  (interactive)
+  (whisper-gt--listener-toggle
+   "command listener"
+   (lambda (text _seconds) (whisper-gt-command-dispatch text))))
 
 (provide 'whisper-gt)
 
