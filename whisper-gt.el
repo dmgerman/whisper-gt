@@ -1194,6 +1194,44 @@ the order they were said.  It runs until this command is called again."
   (interactive)
   (whisper-gt--listener-toggle "command listener" #'whisper-gt--listen-commands-handle))
 
+(defun whisper-gt--command-listener-check ()
+  "Signal a `user-error' unless the command listener is running."
+  (unless (eq (plist-get whisper-gt--listener :handler) #'whisper-gt--listen-commands-handle)
+    (user-error "Whisper: the command listener is not running (M-x whisper-gt-listen-commands)")))
+
+(defun whisper-gt--listener-skip-in-flight ()
+  "Drop the chunks announced but not handled yet.
+They were said before the state was switched by hand."
+  (setq whisper-gt--listener
+        (whisper-gt--plist-with whisper-gt--listener
+                                :next (1+ (plist-get whisper-gt--listener :count))
+                                :pending nil)))
+
+;;;###autoload
+(defun whisper-gt-listen-start-dictating ()
+  "Make the command listener dictate, as saying \"Emacs listen\" does.
+For when the listen phrase is not recognized, as in a noisy room.
+Chunks said before this command and not handled yet are dropped."
+  (interactive)
+  (whisper-gt--command-listener-check)
+  (if (eq (plist-get whisper-gt--listener :state) 'dictating)
+      (message "Whisper: already dictating")
+    (whisper-gt--listener-skip-in-flight)
+    (whisper-gt--listener-dictation-begin)))
+
+;;;###autoload
+(defun whisper-gt-listen-stop-dictating ()
+  "Return the command listener to commands, as saying \"Emacs stop\" does.
+For when the stop phrase is not recognized, as in a noisy room.
+Chunks said before this command and not handled yet are dropped,
+neither inserted nor run as commands."
+  (interactive)
+  (whisper-gt--command-listener-check)
+  (if (not (eq (plist-get whisper-gt--listener :state) 'dictating))
+      (message "Whisper: not dictating")
+    (whisper-gt--listener-skip-in-flight)
+    (whisper-gt--listener-dictation-end)))
+
 (provide 'whisper-gt)
 
 ;;; whisper-gt.el ends here

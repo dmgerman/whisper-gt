@@ -752,6 +752,45 @@ That holds even when point was moved and text typed before it."
       (should (equal (buffer-string) "Some text."))
       (should mark-active))))
 
+(ert-deftest whisper-gt-test-listen-state-switched-by-hand ()
+  "The state commands start and stop dictating; chunks in flight are dropped."
+  (whisper-gt-test-with-listener
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (whisper-gt-test--chunk "/c1.wav" t)
+      (whisper-gt-listen-start-dictating)
+      (should (eq (plist-get whisper-gt--listener :state) 'dictating))
+      ;; Chunk 1 was said before the switch: dropped, not inserted.
+      (funcall (cdr (assoc "/c1.wav" callbacks)) "Noise." nil)
+      (whisper-gt-test--chunk "/c2.wav" t)
+      (funcall (cdr (assoc "/c2.wav" callbacks))
+               (list (whisper-gt-test--seg 0 1 "Some text.")) nil)
+      (whisper-gt-test--chunk "/c3.wav" t)
+      (whisper-gt-listen-stop-dictating)
+      (should (eq (plist-get whisper-gt--listener :state) 'command))
+      (should (equal (buffer-string) "Some text."))
+      (should mark-active)
+      ;; Chunk 3 was said before the switch: neither inserted nor run.
+      (funcall (cdr (assoc "/c3.wav" callbacks))
+               (list (whisper-gt-test--seg 0 1 "Emacs, down.")) nil)
+      (should (equal (buffer-string) "Some text."))
+      (should (null whisper-gt-test--ran))
+      ;; Later chunks are commands again.
+      (whisper-gt-test--chunk "/c4.wav" t)
+      (funcall (cdr (assoc "/c4.wav" callbacks)) "Emacs, down." nil)
+      (should (equal whisper-gt-test--ran '((next-line ""))))
+      ;; Stopping still finishes once every chunk is handled.
+      (whisper-gt-listen-commands)
+      (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+      (should (null whisper-gt--listener)))))
+
+(ert-deftest whisper-gt-test-listen-state-commands-need-the-listener ()
+  (let ((whisper-gt--listener nil))
+    (should-error (whisper-gt-listen-start-dictating) :type 'user-error)
+    (should-error (whisper-gt-listen-stop-dictating) :type 'user-error))
+  (let ((whisper-gt--listener (list :handler #'ignore)))
+    (should-error (whisper-gt-listen-stop-dictating) :type 'user-error)))
+
 ;;;; Mode-line indicator
 
 (ert-deftest whisper-gt-test-mode-line-indicator ()
