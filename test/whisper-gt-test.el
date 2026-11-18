@@ -475,25 +475,30 @@ That holds even when point was moved and text typed before it."
         (whisper-gt-test--chunk "/c2.wav" nil 3.0)
         (whisper-gt-test--chunk "/c3.wav" t 5.0)
         (should (equal (mapcar #'car callbacks) '("/c3.wav" "/c1.wav")))
+        ;; Chunk 3 waits for chunk 1: utterances are handled in order.
         (funcall (cdr (assoc "/c3.wav" callbacks)) "next line" nil)
-        (should (string-match-p "\\`next line (whisper [0-9.]+ s)\\'" (car messages)))
+        (should-not (seq-find (lambda (m) (string-prefix-p "next line" m)) messages))
         (funcall (cdr (assoc "/c1.wav" callbacks)) nil "the transcription server at x does not answer")
-        (should (equal (car messages) "Whisper: the transcription server at x does not answer"))))))
+        (should (member "Whisper: the transcription server at x does not answer" messages))
+        (should (string-match-p "\\`next line (whisper [0-9.]+ s)\\'" (car messages)))))))
 
-(ert-deftest whisper-gt-test-command-transcribe-uses-text-prompt-and-deletes ()
-  "Command mode asks for text without the VAD, with the prompt; deletes the chunk."
+(ert-deftest whisper-gt-test-listener-transcribe-text-with-prompt-and-deletes ()
+  "In the command state a chunk is sent as text with the prompt, then deleted."
   (whisper-gt-test-with-servers
-    (let ((file (make-temp-file "whisper-gt-chunk" nil ".wav"))
-          (result nil))
-      (let ((whisper-gt-command-prompt "undo, next line")
-            (whisper-gt-command-delete-chunks t))
-        (whisper-gt--command-transcribe file (lambda (text _error seconds)
-                                                (setq result (list text seconds))))
+    (whisper-gt-test-with-messages
+      (let ((file (make-temp-file "whisper-gt-chunk" nil ".wav"))
+            (whisper-gt-command-prompt "undo, next line")
+            (whisper-gt-command-delete-chunks t)
+            (handled nil))
+        (cl-letf (((symbol-function 'whisper-gt-recording-start) #'ignore))
+          (whisper-gt--listener-toggle "test" (lambda (result) (push result handled))))
+        (run-hook-with-args 'whisper-gt-event-functions
+                            (list :type "chunk_ready" :audio_file file :speech t))
         ;; language nil, translate nil, fields with the prompt
         (should (equal (cdr (assoc file requests)) '(nil nil (("prompt" . "undo, next line")))))
         (funcall (cdr (assoc file callbacks)) "undo" nil)
-        (should (equal (car result) "undo"))
-        (should (numberp (cadr result)))
+        (should (equal (plist-get (car handled) :text) "undo"))
+        (should (numberp (plist-get (car handled) :seconds)))
         (should-not (file-exists-p file))))))
 
 (ert-deftest whisper-gt-test-command-recording-settings ()
@@ -651,6 +656,101 @@ That holds even when point was moved and text typed before it."
           (should (= stops 1))
           (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
           (should (null whisper-gt--listener)))))))
+
+;;;; The listen command
+
+(ert-deftest whisper-gt-test-ready-results ()
+  (should (equal (whisper-gt--ready-results 1 '((3 . c) (1 . a) (2 . nil) (5 . e)))
+                 '((a c) . 4))))
+
+(ert-deftest whisper-gt-test-keyword-phrase-p ()
+  (let ((whisper-gt-command-keywords '("emacs" "emax")))
+    (should (whisper-gt--keyword-phrase-p "Emacs, stop." '("stop")))
+    (should (whisper-gt--keyword-phrase-p "EMAX stop!" '("stop")))
+    (should-not (whisper-gt--keyword-phrase-p "Stop." '("stop")))
+    (should-not (whisper-gt--keyword-phrase-p "Emacs, stop the music." '("stop")))
+    (should (whisper-gt--keyword-phrase-p "Emacs, listen." '("listen")))))
+
+(ert-deftest whisper-gt-test-dictation-join ()
+  (should (equal (whisper-gt--dictation-join nil) ""))
+  (should (equal (whisper-gt--dictation-join "It was late.") "\n"))
+  (should (equal (whisper-gt--dictation-join "He said \"go!\"") "\n"))
+  (should (equal (whisper-gt--dictation-join "It was a long") " ")))
+
+(defmacro whisper-gt-test-with-listener (&rest body)
+  "Run BODY with the command listener started on stubbed servers."
+  (declare (indent 0) (debug t))
+  `(whisper-gt-test-with-servers
+     (whisper-gt-test-with-commands
+       (whisper-gt-test-with-messages
+         (let ((whisper-gt-command-keywords '("emacs"))
+               (whisper-gt-command-delete-chunks nil)
+               (whisper-gt-listen-phrases '("listen"))
+               (whisper-gt-stop-phrases '("stop")))
+           (whisper-gt-listen-commands)
+           ,@body)))))
+
+(ert-deftest whisper-gt-test-listen-dictates-until-stop ()
+  "Emacs listen starts inserting at point; Emacs stop ends it, not inserted."
+  (whisper-gt-test-with-listener
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (insert "Before. ")
+      (whisper-gt-test--chunk "/c1.wav" t)
+      (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, listen." nil)
+      (should (eq (plist-get whisper-gt--listener :state) 'dictating))
+      ;; While dictating, chunks are sent for segments.
+      (whisper-gt-test--chunk "/c2.wav" t)
+      (whisper-gt-test--chunk "/c3.wav" t)
+      (whisper-gt-test--chunk "/c4.wav" t)
+      (should (null (assoc "/c2.wav" requests)))
+      (funcall (cdr (assoc "/c2.wav" callbacks))
+               (list (whisper-gt-test--seg 0 1 "It was a long")) nil)
+      (funcall (cdr (assoc "/c3.wav" callbacks))
+               (list (whisper-gt-test--seg 0 1 "day. We went home.")) nil)
+      (funcall (cdr (assoc "/c4.wav" callbacks))
+               (list (whisper-gt-test--seg 0 1 "Emacs, stop.")) nil)
+      (should (eq (plist-get whisper-gt--listener :state) 'command))
+      (should (equal (buffer-string) "Before. It was a long day.\nWe went home."))
+      (should mark-active)
+      (should (equal (buffer-substring (region-beginning) (region-end))
+                     "It was a long day.\nWe went home."))
+      ;; Back in the command state: commands run again.
+      (whisper-gt-test--chunk "/c5.wav" t)
+      (funcall (cdr (assoc "/c5.wav" callbacks)) "Emacs, down." nil)
+      (should (equal whisper-gt-test--ran '((next-line "")))))))
+
+(ert-deftest whisper-gt-test-listen-order-decides-the-state ()
+  "A chunk after listen that is transcribed first is still dictated."
+  (whisper-gt-test-with-listener
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (whisper-gt-test--chunk "/c1.wav" t)
+      (whisper-gt-test--chunk "/c2.wav" t)
+      ;; Chunk 2 was sent while in the command state, so as text.
+      (funcall (cdr (assoc "/c2.wav" callbacks)) "Emacs, down. Hello there." nil)
+      (should (null whisper-gt-test--ran))
+      (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, listen." nil)
+      (should (null whisper-gt-test--ran))
+      (should (equal (buffer-string) "Emacs, down.\nHello there.")))))
+
+(ert-deftest whisper-gt-test-listener-stop-ends-the-dictation ()
+  "Stopping the listener while dictating ends the dictation."
+  (whisper-gt-test-with-listener
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (whisper-gt-test--chunk "/c1.wav" t)
+      (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, listen." nil)
+      (whisper-gt-test--chunk "/c2.wav" t)
+      (funcall (cdr (assoc "/c2.wav" callbacks))
+               (list (whisper-gt-test--seg 0 1 "Some text.")) nil)
+      (should (equal (string-trim (whisper-gt--mode-line-indicator))
+                     (string-trim whisper-gt-mode-line-dictating)))
+      (whisper-gt-listen-commands)
+      (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+      (should (null whisper-gt--listener))
+      (should (equal (buffer-string) "Some text."))
+      (should mark-active))))
 
 ;;;; Mode-line indicator
 

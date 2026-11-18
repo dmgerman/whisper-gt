@@ -495,9 +495,17 @@ which makes Whisper more likely to write those words.  Nil sends none."
 
 (defvar whisper-gt--listener nil
   "The listening session in progress (processor test or commands), or nil.
-A plist: :name, shown in messages; :handler, called with the text of
-each utterance and the seconds its transcription took; :stopping,
-non-nil once it has been asked to stop.")
+A plist:
+  :name      shown in messages;
+  :handler   called with each utterance's result, in chunk order;
+  :stopping  non-nil once it has been asked to stop;
+  :stopped   non-nil once the server has sent recording_stopped;
+  :count     how many chunks have been announced;
+  :next      the number of the next chunk to hand to :handler;
+  :pending   an alist (NUMBER . RESULT-OR-NIL) of results not handled yet;
+  :state     `command' or `dictating' (the command listener);
+  :start, :marker, :last-text  where dictated text goes, while dictating.
+A result is a plist (:text TEXT :segments SEGMENTS-OR-NIL :seconds S).")
 
 (defvar whisper-gt--dictation nil
   "The dictation in progress, or nil.
@@ -758,55 +766,109 @@ does not know the setting ignores it."
     (silence_threshold . ,whisper-gt-command-silence-threshold)
     (keep_full_recording . :json-false)))
 
-(defun whisper-gt--command-transcribe (file callback)
-  "Transcribe the command in FILE as command mode does; return the process.
-CALLBACK receives the text (or nil), an error message (or nil) and the
-seconds the transcription took.  The request asks for text without the
-VAD, with `whisper-gt-command-prompt'; with
-`whisper-gt-command-delete-chunks' the file is deleted afterwards."
-  (let ((sent (float-time)))
-    (whisper-gt-transcribe-file
-     file
-     (lambda (text error)
-       (when (and whisper-gt-command-delete-chunks (file-exists-p file))
-         (delete-file file))
-       (funcall callback text error (- (float-time) sent)))
-     nil nil
-     (and whisper-gt-command-prompt `(("prompt" . ,whisper-gt-command-prompt))))))
-
 (defun whisper-gt--listener-finish ()
-  "End the listening session: stop listening to the server's events."
+  "End the listening session: stop listening to the server's events.
+A dictation in progress inside it is ended first."
+  (when (eq (plist-get whisper-gt--listener :state) 'dictating)
+    (whisper-gt--listener-dictation-end))
   (remove-hook 'whisper-gt-event-functions #'whisper-gt--listener-event)
   (setq whisper-gt--listener nil)
   (force-mode-line-update t))
 
+(defun whisper-gt--listener-maybe-finish ()
+  "Finish the session when it has stopped and every chunk has been handled."
+  (let ((listener whisper-gt--listener))
+    (when (and listener (plist-get listener :stopped)
+               (> (plist-get listener :next) (plist-get listener :count)))
+      (whisper-gt--listener-finish)
+      (message "Whisper: %s stopped" (plist-get listener :name)))))
+
+(defun whisper-gt--ready-results (next pending)
+  "Return (RESULTS . NEW-NEXT): the results in PENDING from NEXT on, in order.
+RESULTS stops at the first number missing from PENDING; nil results (a
+chunk without speech, a failed transcription) are left out."
+  (let ((cell (assq next pending)))
+    (if (null cell)
+        (cons nil next)
+      (let ((rest (whisper-gt--ready-results (1+ next) pending)))
+        (cons (if (cdr cell) (cons (cdr cell) (car rest)) (car rest))
+              (cdr rest))))))
+
+(defun whisper-gt--listener-result (listener number result)
+  "Record RESULT for chunk NUMBER of LISTENER; hand on what is ready, in order.
+Results for a session that is no longer in progress are ignored."
+  (when (and whisper-gt--listener (eq listener (plist-get whisper-gt--listener :id)))
+    (let* ((pending (cons (cons number result) (plist-get whisper-gt--listener :pending)))
+           (ready (whisper-gt--ready-results (plist-get whisper-gt--listener :next) pending)))
+      (setq whisper-gt--listener
+            (whisper-gt--plist-with
+             whisper-gt--listener
+             :next (cdr ready)
+             :pending (seq-remove (lambda (cell) (< (car cell) (cdr ready))) pending)))
+      ;; Each result can change the state the next one is handled in.
+      (dolist (each (car ready))
+        (when whisper-gt--listener
+          (funcall (plist-get whisper-gt--listener :handler) each)))
+      (whisper-gt--listener-maybe-finish))))
+
+(defun whisper-gt--listener-transcribe (listener number file dictating)
+  "Transcribe chunk NUMBER of LISTENER from FILE.
+While DICTATING, ask for segments (for the layout of dictation);
+otherwise for text, which is faster.  The chunk file is deleted
+afterwards when `whisper-gt-command-delete-chunks' is non-nil."
+  (let ((sent (float-time))
+        (done (lambda (result error)
+                (when (and whisper-gt-command-delete-chunks (file-exists-p file))
+                  (delete-file file))
+                (when error (message "Whisper: %s" error))
+                (whisper-gt--listener-result listener number result))))
+    (if dictating
+        (whisper-gt-transcribe-segments
+         file
+         (lambda (segments error)
+           (funcall done
+                    (and segments
+                         (list :text (string-join (mapcar (lambda (s) (plist-get s :text))
+                                                          segments)
+                                                  " ")
+                               :segments segments :seconds (- (float-time) sent)))
+                    error)))
+      (whisper-gt-transcribe-file
+       file
+       (lambda (text error)
+         (funcall done
+                  (and text (not (string-empty-p text))
+                       (list :text text :segments nil :seconds (- (float-time) sent)))
+                  error))
+       nil nil
+       (and whisper-gt-command-prompt `(("prompt" . ,whisper-gt-command-prompt)))))))
+
 (defun whisper-gt--listener-event (event)
-  "Pass the text of each chunk with speech in EVENT to the session's handler."
+  "Act on EVENT from the recording server for the listening session."
   (let ((listener whisper-gt--listener))
     (when listener
       (pcase (plist-get event :type)
         ("chunk_ready"
-         ;; An answer that arrives after the recording stopped is still handled.
-         (when (plist-get event :speech)
-           (let ((handler (plist-get listener :handler)))
-             (whisper-gt--command-transcribe
-              (plist-get event :audio_file)
-              (lambda (text error seconds)
-                (cond
-                 (error (message "Whisper: %s" error))
-                 ((and text (not (string-empty-p text)))
-                  (funcall handler text seconds))))))))
+         (let ((number (1+ (plist-get listener :count)))
+               (id (plist-get listener :id)))
+           (setq whisper-gt--listener (whisper-gt--plist-with listener :count number))
+           (if (plist-get event :speech)
+               (whisper-gt--listener-transcribe
+                id number (plist-get event :audio_file)
+                (eq (plist-get listener :state) 'dictating))
+             (whisper-gt--listener-result id number nil))))
         ("recording_stopped"
-         (whisper-gt--listener-finish)
-         (message "Whisper: %s stopped" (plist-get listener :name)))
+         (setq whisper-gt--listener (whisper-gt--plist-with listener :stopped t))
+         (whisper-gt--listener-maybe-finish))
         ("error"
          (message "Whisper: the recording server reported: %s"
                   (plist-get event :error)))))))
 
 (defun whisper-gt--listener-toggle (name handler)
   "Start a listening session called NAME with HANDLER, or stop it.
-HANDLER is called with the text of each utterance and the seconds its
-transcription took.  Only one session or dictation runs at a time."
+HANDLER is called with the result of each utterance, in the order the
+utterances were said; see `whisper-gt--listener'.  Only one session or
+dictation runs at a time."
   (let ((running (and whisper-gt--listener (plist-get whisper-gt--listener :name))))
     (cond
      (whisper-gt--dictation
@@ -815,7 +877,10 @@ transcription took.  Only one session or dictation runs at a time."
       (user-error "Whisper: the %s is running; stop it first" running))
      ((null running)
       (whisper-gt-connect)
-      (setq whisper-gt--listener (list :name name :handler handler :stopping nil))
+      (setq whisper-gt--listener
+            (list :id (list 'listener) :name name :handler handler
+                  :stopping nil :stopped nil :count 0 :next 1 :pending nil
+                  :state 'command))
       (force-mode-line-update t)
       (add-hook 'whisper-gt-event-functions #'whisper-gt--listener-event)
       (condition-case err
@@ -842,7 +907,8 @@ progress.  See `whisper-gt-command-silence-threshold',
   (interactive)
   (whisper-gt--listener-toggle
    "processor test"
-   (lambda (text seconds) (message "%s (whisper %.2f s)" text seconds))))
+   (lambda (result)
+     (message "%s (whisper %.2f s)" (plist-get result :text) (plist-get result :seconds)))))
 
 ;;;; Mode-line indicator
 
@@ -850,6 +916,11 @@ progress.  See `whisper-gt-command-silence-threshold',
   "Text at the left of the mode line while whisper-gt is listening.
 Shown by `whisper-gt-indicator-mode' while the command listener or the
 processor test runs, in the face `whisper-gt-mode-line-listening'."
+  :type 'string
+  :group 'whisper-gt)
+
+(defcustom whisper-gt-mode-line-dictating " 🎤 ✍ "
+  "Text at the left of the mode line while the command listener dictates."
   :type 'string
   :group 'whisper-gt)
 
@@ -866,11 +937,14 @@ stand out, becomes the background, so the tint follows the theme."
 (defun whisper-gt--mode-line-indicator ()
   "Return the mode-line text for the listening session, or nil."
   (when whisper-gt--listener
-    (concat (propertize whisper-gt-mode-line-listening
-                        'face 'whisper-gt-mode-line-listening
-                        'help-echo (format "whisper-gt: %s listening"
-                                           (plist-get whisper-gt--listener :name)))
-            " ")))
+    (let ((dictating (eq (plist-get whisper-gt--listener :state) 'dictating)))
+      (concat (propertize (if dictating whisper-gt-mode-line-dictating
+                            whisper-gt-mode-line-listening)
+                          'face 'whisper-gt-mode-line-listening
+                          'help-echo (format "whisper-gt: %s %s"
+                                             (plist-get whisper-gt--listener :name)
+                                             (if dictating "dictating" "listening")))
+              " "))))
 
 ;;;###autoload
 (define-minor-mode whisper-gt-indicator-mode
@@ -1009,17 +1083,116 @@ prompt and be interrupted like any other command."
       (funcall function payload)
     (error (message "Whisper: %s failed: %s" function (error-message-string err)))))
 
+(defcustom whisper-gt-listen-phrases '("listen")
+  "Phrases that, after a keyword, start dictating in the command listener.
+From then on each utterance is inserted at the point where the phrase
+was heard, until a phrase of `whisper-gt-stop-phrases'."
+  :type '(repeat string)
+  :group 'whisper-gt)
+
+(defcustom whisper-gt-stop-phrases '("stop")
+  "Phrases that, after a keyword, stop dictating in the command listener.
+The whole utterance must be the keyword and the phrase."
+  :type '(repeat string)
+  :group 'whisper-gt)
+
+(defun whisper-gt--keyword-phrase-p (text phrases)
+  "Return non-nil when TEXT is a keyword followed by exactly one of PHRASES.
+Case and punctuation are ignored."
+  (let ((words (mapcar #'car (whisper-gt--words text)))
+        (keywords (mapcar (lambda (k) (car (car (whisper-gt--words k))))
+                          whisper-gt-command-keywords)))
+    (and words (member (car words) keywords)
+         (seq-some (lambda (phrase)
+                     (equal (cdr words) (mapcar #'car (whisper-gt--words phrase))))
+                   phrases))))
+
+(defun whisper-gt--listener-dictation-begin ()
+  "Start dictating into the selected window's buffer, at its point."
+  (let* ((window (selected-window))
+         (buffer (window-buffer window))
+         (point (window-point window)))
+    (setq whisper-gt--listener
+          (whisper-gt--plist-with
+           whisper-gt--listener
+           :state 'dictating
+           :start (with-current-buffer buffer (copy-marker point nil))
+           :marker (with-current-buffer buffer (copy-marker point t))
+           :last-text nil))
+    (force-mode-line-update t)
+    (message "Whisper: dictating into %s; say a keyword and %s to stop"
+             (buffer-name buffer) (car whisper-gt-stop-phrases))))
+
+(defun whisper-gt--listener-dictation-end ()
+  "Stop dictating: the inserted text becomes the region, point at its end."
+  (let ((start (plist-get whisper-gt--listener :start))
+        (end (plist-get whisper-gt--listener :marker)))
+    (when (plist-get whisper-gt--listener :last-text)
+      (whisper-gt--select-inserted start end))
+    (set-marker start nil)
+    (set-marker end nil)
+    (setq whisper-gt--listener
+          (whisper-gt--plist-with whisper-gt--listener
+                                  :state 'command :start nil :marker nil :last-text nil))
+    (force-mode-line-update t)
+    (message "Whisper: dictation ended")))
+
+(defun whisper-gt--dictated-text (result)
+  "Return the text of RESULT laid out as dictation is.
+With segments, as `whisper-gt-paragraphs-format' lays them out;
+otherwise one sentence to a line."
+  (funcall whisper-gt-cleanup-function
+           (if (plist-get result :segments)
+               (whisper-gt-paragraphs-format (plist-get result :segments)
+                                             whisper-gt-paragraph-pause)
+             (string-join (whisper-gt--sentences (plist-get result :text)) "\n"))))
+
+(defun whisper-gt--dictation-join (previous)
+  "Return what goes between PREVIOUS, the text inserted last, and the next.
+A new line after a finished sentence, otherwise a space, so that a short
+pause in the middle of a sentence does not break it."
+  (cond
+   ((null previous) "")
+   ;; In a character class `]' is literal only first.
+   ((string-match-p "[.?!。？！][]\"'”’)」』]*\\'" previous) "\n")
+   (t " ")))
+
+(defun whisper-gt--listener-insert (result)
+  "Insert the text of RESULT where the command listener is dictating."
+  (let ((text (whisper-gt--dictated-text result)))
+    (unless (string-empty-p text)
+      (whisper-gt--insert
+       (plist-get whisper-gt--listener :marker)
+       (concat (whisper-gt--dictation-join (plist-get whisper-gt--listener :last-text))
+               text))
+      (setq whisper-gt--listener
+            (whisper-gt--plist-with whisper-gt--listener :last-text text)))))
+
+(defun whisper-gt--listen-commands-handle (result)
+  "Handle RESULT, one utterance, in the command listener's current state."
+  (let ((text (plist-get result :text)))
+    (if (eq (plist-get whisper-gt--listener :state) 'dictating)
+        (if (whisper-gt--keyword-phrase-p text whisper-gt-stop-phrases)
+            (whisper-gt--listener-dictation-end)
+          (whisper-gt--listener-insert result))
+      (if (whisper-gt--keyword-phrase-p text whisper-gt-listen-phrases)
+          (whisper-gt--listener-dictation-begin)
+        (whisper-gt-command-dispatch text)))))
+
 ;;;###autoload
 (defun whisper-gt-listen-commands ()
   "Start listening for spoken commands, or stop.
 Each utterance is KEYWORD COMMAND [PAYLOAD], see
 `whisper-gt-command-keywords' and `whisper-gt-commands'; it is run by
 `whisper-gt-command-dispatch' in the window selected when its
-transcription arrives.  It runs until this command is called again."
+transcription arrives.  A keyword and a phrase of
+`whisper-gt-listen-phrases' (\"Emacs listen\") start dictating at the
+point of the selected window: what is said is inserted there, as
+`whisper-gt-transcribe' inserts it, until a keyword and a phrase of
+`whisper-gt-stop-phrases' (\"Emacs stop\").  Utterances are handled in
+the order they were said.  It runs until this command is called again."
   (interactive)
-  (whisper-gt--listener-toggle
-   "command listener"
-   (lambda (text _seconds) (whisper-gt-command-dispatch text))))
+  (whisper-gt--listener-toggle "command listener" #'whisper-gt--listen-commands-handle))
 
 (provide 'whisper-gt)
 
