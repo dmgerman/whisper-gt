@@ -503,7 +503,9 @@ A plist:
   :count     how many chunks have been announced;
   :next      the number of the next chunk to hand to :handler;
   :pending   an alist (NUMBER . RESULT-OR-NIL) of results not handled yet;
-  :state     `command' or `dictating' (the command listener);
+  :state     `command', `dictating' or `idle' (the command listener;
+             `idle' once it is stopping: results are ignored);
+  :warnings  the command listener's `whisper-gt-command-warnings';
   :start, :marker, :last-text  where dictated text goes, while dictating;
   :overlay   shows that text, while dictating.
 A result is a plist (:text TEXT :segments SEGMENTS-OR-NIL :seconds S).")
@@ -1014,6 +1016,31 @@ Phrases are compared without case or punctuation."
   :type '(repeat (cons function (repeat string)))
   :group 'whisper-gt)
 
+(defcustom whisper-gt-command-warnings 'commands
+  "Which utterances `whisper-gt-command-dispatch' warns about.
+  `commands'  a keyword followed by no command it understands (the default);
+  `all'       also an utterance that does not start with a keyword;
+  nil         none.
+With a prefix argument, `whisper-gt-listen-commands' warns about all for
+that session."
+  :type '(choice (const :tag "Commands not understood" commands)
+                 (const :tag "Also utterances without a keyword" all)
+                 (const :tag "None" nil))
+  :group 'whisper-gt)
+
+(defun whisper-gt--command-warnings ()
+  "Return the warnings in force: the command listener's, else the option's."
+  (if (plist-member whisper-gt--listener :warnings)
+      (plist-get whisper-gt--listener :warnings)
+    whisper-gt-command-warnings))
+
+(defun whisper-gt--command-warn (level format &rest args)
+  "Show FORMAT with ARGS, prefixed by \"Whisper: \", when LEVEL is warned about.
+LEVEL is `commands' or `all', see `whisper-gt-command-warnings'."
+  (let ((warnings (whisper-gt--command-warnings)))
+    (when (or (eq warnings 'all) (and (eq warnings 'commands) (eq level 'commands)))
+      (apply #'message (concat "Whisper: " format) args))))
+
 (defvar whisper-gt--command-retry nil
   "The words after the keyword of the last unrecognized command, or nil.
 A list of the words as Whisper wrote them; see
@@ -1078,6 +1105,7 @@ Return a plist whose :status is one of
 
 (defun whisper-gt-command-dispatch (text)
   "Run the command spoken in TEXT, or warn that there is none.
+Which utterances are warned about is set by `whisper-gt-command-warnings'.
 When the command is not recognized, the words after the keyword are
 remembered: the next command said without a payload gets them, less as
 many leading words as its phrase has (so \"computer srch foo\" then
@@ -1088,13 +1116,14 @@ prompt and be interrupted like any other command."
     (pcase (plist-get parse :status)
       ('empty nil)
       ('no-keyword
-       (message "Whisper: not a command (no keyword): %s" text))
+       (whisper-gt--command-warn 'all "not a command (no keyword): %s" text))
       ('no-command
-       (message "Whisper: a keyword without a command: %s" text))
+       (whisper-gt--command-warn 'commands "a keyword without a command: %s" text))
       ('unknown
        (setq whisper-gt--command-retry (plist-get parse :words))
-       (message "Whisper: unknown command: %s (say the keyword and a command to use its words)"
-                text))
+       (whisper-gt--command-warn
+        'commands "unknown command: %s (say the keyword and a command to use its words)"
+        text))
       ('command
        (let* ((payload (plist-get parse :payload))
               (retry whisper-gt--command-retry)
@@ -1207,16 +1236,19 @@ pause in the middle of a sentence does not break it."
 (defun whisper-gt--listen-commands-handle (result)
   "Handle RESULT, one utterance, in the command listener's current state."
   (let ((text (plist-get result :text)))
-    (if (eq (plist-get whisper-gt--listener :state) 'dictating)
-        (if (whisper-gt--keyword-phrase-p text whisper-gt-stop-phrases)
-            (whisper-gt--listener-dictation-end)
-          (whisper-gt--listener-insert result))
-      (if (whisper-gt--keyword-phrase-p text whisper-gt-listen-phrases)
-          (whisper-gt--listener-dictation-begin)
-        (whisper-gt-command-dispatch text)))))
+    (pcase (plist-get whisper-gt--listener :state)
+      ('idle nil)
+      ('dictating
+       (if (whisper-gt--keyword-phrase-p text whisper-gt-stop-phrases)
+           (whisper-gt--listener-dictation-end)
+         (whisper-gt--listener-insert result)))
+      (_
+       (if (whisper-gt--keyword-phrase-p text whisper-gt-listen-phrases)
+           (whisper-gt--listener-dictation-begin)
+         (whisper-gt-command-dispatch text))))))
 
 ;;;###autoload
-(defun whisper-gt-listen-commands ()
+(defun whisper-gt-listen-commands (&optional warn-all)
   "Start listening for spoken commands, or stop.
 Each utterance is KEYWORD COMMAND [PAYLOAD], see
 `whisper-gt-command-keywords' and `whisper-gt-commands'; it is run by
@@ -1226,14 +1258,37 @@ transcription arrives.  A keyword and a phrase of
 point of the selected window: what is said is inserted there, as
 `whisper-gt-transcribe' inserts it, until a keyword and a phrase of
 `whisper-gt-stop-phrases' (\"Emacs stop\").  Utterances are handled in
-the order they were said.  It runs until this command is called again."
-  (interactive)
-  (whisper-gt--listener-toggle "command listener" #'whisper-gt--listen-commands-handle))
+the order they were said.  It runs until this command is called again.
+Stopping it ends a dictation in progress first, as
+`whisper-gt-listen-stop-dictating' does, and then ignores what is
+still being transcribed: no command runs and no text is inserted.
+`whisper-gt-command-warnings' says which utterances are warned about;
+with a prefix argument WARN-ALL, all those not understood, including
+those without a keyword."
+  (interactive "P")
+  (let ((starting (null whisper-gt--listener)))
+    (when (and (eq (plist-get whisper-gt--listener :handler) #'whisper-gt--listen-commands-handle)
+               (not (plist-get whisper-gt--listener :stopping)))
+      (whisper-gt--listen-commands-idle))
+    (whisper-gt--listener-toggle "command listener" #'whisper-gt--listen-commands-handle)
+    (when (and starting whisper-gt--listener)
+      (setq whisper-gt--listener
+            (whisper-gt--plist-with whisper-gt--listener
+                                    :warnings (if warn-all 'all whisper-gt-command-warnings))))))
+
+(defun whisper-gt--listen-commands-idle ()
+  "Put the command listener in the `idle' state, ending any dictation first."
+  (when (eq (plist-get whisper-gt--listener :state) 'dictating)
+    (whisper-gt--listener-skip-in-flight)
+    (whisper-gt--listener-dictation-end))
+  (setq whisper-gt--listener (whisper-gt--plist-with whisper-gt--listener :state 'idle)))
 
 (defun whisper-gt--command-listener-check ()
   "Signal a `user-error' unless the command listener is running."
   (unless (eq (plist-get whisper-gt--listener :handler) #'whisper-gt--listen-commands-handle)
-    (user-error "Whisper: the command listener is not running (M-x whisper-gt-listen-commands)")))
+    (user-error "Whisper: the command listener is not running (M-x whisper-gt-listen-commands)"))
+  (when (eq (plist-get whisper-gt--listener :state) 'idle)
+    (user-error "Whisper: the command listener is stopping")))
 
 (defun whisper-gt--listener-skip-in-flight ()
   "Drop the chunks announced but not handled yet.

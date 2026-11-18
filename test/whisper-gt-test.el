@@ -632,11 +632,57 @@ with the indicator; it is removed when the dictation ends."
 (ert-deftest whisper-gt-test-command-dispatch ()
   (whisper-gt-test-with-commands
     (whisper-gt-test-with-messages
-      (whisper-gt-command-dispatch "Computer, search Foo Bar.")
-      (whisper-gt-command-dispatch "OK... no keyword here")
-      (should (string-prefix-p "Whisper: not a command (no keyword)" (car messages)))
-      (whisper-gt-command-dispatch "okay down")
-      (should (equal whisper-gt-test--ran '((next-line "") (search "Foo Bar")))))))
+      (let ((whisper-gt-command-warnings 'all))
+        (whisper-gt-command-dispatch "Computer, search Foo Bar.")
+        (whisper-gt-command-dispatch "OK... no keyword here")
+        (should (string-prefix-p "Whisper: not a command (no keyword)" (car messages)))
+        (whisper-gt-command-dispatch "okay down")
+        (should (equal whisper-gt-test--ran '((next-line "") (search "Foo Bar"))))))))
+
+(ert-deftest whisper-gt-test-command-warnings ()
+  "By default only a keyword without a command understood is warned about."
+  (whisper-gt-test-with-commands
+    (whisper-gt-test-with-messages
+      (let ((whisper-gt--listener nil))
+        (let ((whisper-gt-command-warnings 'commands))
+          (whisper-gt-command-dispatch "no keyword here")
+          (should (null messages))
+          (whisper-gt-command-dispatch "Computer.")
+          (should (string-prefix-p "Whisper: a keyword without a command" (car messages)))
+          (whisper-gt-command-dispatch "Computer, srch foo.")
+          (should (string-prefix-p "Whisper: unknown command" (car messages))))
+        (let ((whisper-gt-command-warnings nil))
+          (whisper-gt-command-dispatch "no keyword here")
+          (whisper-gt-command-dispatch "Computer.")
+          (whisper-gt-command-dispatch "Computer, srch foo.")
+          (should (= (length messages) 2)))
+        (let ((whisper-gt-command-warnings 'all))
+          (whisper-gt-command-dispatch "no keyword here")
+          (should (string-prefix-p "Whisper: not a command (no keyword)" (car messages))))))))
+
+(ert-deftest whisper-gt-test-command-warnings-default ()
+  (should (eq (default-value 'whisper-gt-command-warnings) 'commands)))
+
+(ert-deftest whisper-gt-test-listen-commands-prefix-warns-about-all ()
+  "With a prefix argument the listener warns about all; without, as the option."
+  (whisper-gt-test-with-servers
+    (whisper-gt-test-with-commands
+      (whisper-gt-test-with-messages
+        (let ((whisper-gt-command-warnings nil))
+          (whisper-gt-listen-commands t)
+          (should (eq (plist-get whisper-gt--listener :warnings) 'all))
+          (whisper-gt-command-dispatch "no keyword here")
+          (should (string-prefix-p "Whisper: not a command" (car messages)))
+          (whisper-gt-listen-commands)
+          (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+          (should (null whisper-gt--listener))
+          (whisper-gt-listen-commands)
+          (should (null (plist-get whisper-gt--listener :warnings)))
+          (let ((before (length messages)))
+            (whisper-gt-command-dispatch "Computer, srch foo.")
+            (should (= (length messages) before)))
+          (whisper-gt-listen-commands)
+          (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped")))))))
 
 (ert-deftest whisper-gt-test-command-retry-uses-the-unrecognized-words ()
   "An unknown command's words go to the next command said without a payload."
@@ -795,6 +841,45 @@ with the indicator; it is removed when the dictation ends."
       (should (null whisper-gt--listener))
       (should (equal (buffer-string) "Some text."))
       (should mark-active))))
+
+(ert-deftest whisper-gt-test-listener-stop-goes-idle ()
+  "Stopping the listener ends the dictation at once, then ignores the rest:
+chunks still transcribing, and the last chunk, are neither inserted nor run."
+  (whisper-gt-test-with-listener
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (whisper-gt-test--chunk "/c1.wav" t)
+      (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, listen." nil)
+      (whisper-gt-test--chunk "/c2.wav" t)
+      (funcall (cdr (assoc "/c2.wav" callbacks))
+               (list (whisper-gt-test--seg 0 1 "Some text.")) nil)
+      (whisper-gt-test--chunk "/c3.wav" t)
+      (whisper-gt-listen-commands)
+      ;; The dictation ends before the recording does.
+      (should (eq (plist-get whisper-gt--listener :state) 'idle))
+      (should (null (whisper-gt-test--insertion-overlays)))
+      (should mark-active)
+      (should-error (whisper-gt-listen-start-dictating) :type 'user-error)
+      (funcall (cdr (assoc "/c3.wav" callbacks))
+               (list (whisper-gt-test--seg 0 1 "More text.")) nil)
+      (whisper-gt-test--chunk "/c4.wav" t)
+      ;; Chunk 4, the last, is sent for text: the listener is no longer dictating.
+      (funcall (cdr (assoc "/c4.wav" callbacks)) "Emacs, down." nil)
+      (should (equal (buffer-string) "Some text."))
+      (should (null whisper-gt-test--ran))
+      (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+      (should (null whisper-gt--listener)))))
+
+(ert-deftest whisper-gt-test-listener-stop-ignores-commands-in-flight ()
+  "A command still transcribing when the listener stops does not run."
+  (whisper-gt-test-with-listener
+    (whisper-gt-test--chunk "/c1.wav" t)
+    (whisper-gt-listen-commands)
+    (should (eq (plist-get whisper-gt--listener :state) 'idle))
+    (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, down." nil)
+    (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+    (should (null whisper-gt-test--ran))
+    (should (null whisper-gt--listener))))
 
 (ert-deftest whisper-gt-test-listen-state-switched-by-hand ()
   "The state commands start and stop dictating; chunks in flight are dropped."
