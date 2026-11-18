@@ -353,6 +353,50 @@ That holds even when point was moved and text typed before it."
       (should (equal (buffer-string) "AoneB"))
       (should-not mark-active))))
 
+(defun whisper-gt-test--insertion-overlays ()
+  "Return the overlays in the current buffer that show a dictation."
+  (seq-filter (lambda (o) (eq (overlay-get o 'face) 'whisper-gt-inserting))
+              (overlays-in (point-min) (point-max))))
+
+(ert-deftest whisper-gt-test-dictation-overlay-shows-the-inserted-text ()
+  "While dictating, an overlay covers the text inserted so far and ends
+with the indicator; it is removed when the dictation ends."
+  (whisper-gt-test-with-servers
+    (with-temp-buffer
+      (insert "AB")
+      (goto-char 2)
+      (whisper-gt-transcribe)
+      (let ((overlay (car (whisper-gt-test--insertion-overlays))))
+        (should overlay)
+        (should (= (overlay-start overlay) 2))
+        (should (= (overlay-end overlay) 2))
+        (should (equal (overlay-get overlay 'after-string) whisper-gt-insertion-indicator))
+        (whisper-gt-test--chunk "/c1.wav" t)
+        (whisper-gt-test--chunk "/c2.wav" t)
+        (whisper-gt-test--answer callbacks "/c1.wav" "one")
+        (whisper-gt-test--answer callbacks "/c2.wav" "two")
+        (should (equal (buffer-substring (overlay-start overlay) (overlay-end overlay))
+                       "one\n\ntwo"))
+        (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+        (should (null (whisper-gt-test--insertion-overlays)))))))
+
+(ert-deftest whisper-gt-test-dictation-abort-removes-the-overlay ()
+  (whisper-gt-test-with-servers
+    (with-temp-buffer
+      (whisper-gt-transcribe)
+      (should (whisper-gt-test--insertion-overlays))
+      (whisper-gt-transcribe-abort)
+      (should (null (whisper-gt-test--insertion-overlays))))))
+
+(ert-deftest whisper-gt-test-dictation-overlay-without-indicator ()
+  (let ((whisper-gt-insertion-indicator nil))
+    (whisper-gt-test-with-servers
+      (with-temp-buffer
+        (whisper-gt-transcribe)
+        (should (null (overlay-get (car (whisper-gt-test--insertion-overlays))
+                                   'after-string)))
+        (whisper-gt-transcribe-abort)))))
+
 (ert-deftest whisper-gt-test-dictation-reports-transcription-after-stop ()
   "After recording stops, Emacs says how many chunks are still transcribing."
   (whisper-gt-test-with-servers
@@ -783,6 +827,29 @@ That holds even when point was moved and text typed before it."
       (whisper-gt-listen-commands)
       (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
       (should (null whisper-gt--listener)))))
+
+(ert-deftest whisper-gt-test-listen-overlay-while-dictating ()
+  "The listener's dictation has the overlay from listen until stop."
+  (whisper-gt-test-with-listener
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (whisper-gt-test--chunk "/c1.wav" t)
+      (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, listen." nil)
+      (should (whisper-gt-test--insertion-overlays))
+      (whisper-gt-test--chunk "/c2.wav" t)
+      (funcall (cdr (assoc "/c2.wav" callbacks))
+               (list (whisper-gt-test--seg 0 1 "Some text.")) nil)
+      (let ((overlay (car (whisper-gt-test--insertion-overlays))))
+        (should (equal (buffer-substring (overlay-start overlay) (overlay-end overlay))
+                       "Some text.")))
+      (whisper-gt-listen-stop-dictating)
+      (should (null (whisper-gt-test--insertion-overlays)))
+      ;; Stopping the listener while dictating removes it too.
+      (whisper-gt-listen-start-dictating)
+      (should (whisper-gt-test--insertion-overlays))
+      (whisper-gt-listen-commands)
+      (run-hook-with-args 'whisper-gt-event-functions '(:type "recording_stopped"))
+      (should (null (whisper-gt-test--insertion-overlays))))))
 
 (ert-deftest whisper-gt-test-listen-state-commands-need-the-listener ()
   (let ((whisper-gt--listener nil))

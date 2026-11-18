@@ -29,6 +29,10 @@ start or stop them.
   =h:mm:ss= from an hour on).
 - =M-x whisper-gt-transcribe-abort= :: abandon the dictation.
 
+While a dictation runs, the text inserted so far is shown in the face
+=whisper-gt-inserting=, followed by =whisper-gt-insertion-indicator= (a
+microphone) where the next text will go.
+
 Each chunk is transcribed in its own process, so Emacs does not wait.
 By default the recording server is asked to drop long pauses
 (=drop_silence=), so each stretch of speech is a chunk with its offset,
@@ -46,6 +50,7 @@ and the transcription server is asked for segments with times
 | =whisper-gt-paragraph-pause=   | 2.0 seconds                        |
 | =whisper-gt-chunk-separator=   | an empty line                      |
 | =whisper-gt-cleanup-function=  | =whisper-gt-clean-text=            |
+| =whisper-gt-insertion-indicator= | " 🎤 " (=nil= shows none)        |
 | =whisper-gt-connect-timeout=   | 5 seconds                          |
 | =whisper-gt-curl-program=      | =curl=                             |
 | =whisper-gt-event-functions=   | =(whisper-gt-event-log)=           |

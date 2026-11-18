@@ -504,7 +504,8 @@ A plist:
   :next      the number of the next chunk to hand to :handler;
   :pending   an alist (NUMBER . RESULT-OR-NIL) of results not handled yet;
   :state     `command' or `dictating' (the command listener);
-  :start, :marker, :last-text  where dictated text goes, while dictating.
+  :start, :marker, :last-text  where dictated text goes, while dictating;
+  :overlay   shows that text, while dictating.
 A result is a plist (:text TEXT :segments SEGMENTS-OR-NIL :seconds S).")
 
 (defvar whisper-gt--dictation nil
@@ -518,7 +519,33 @@ A plist with these keys:
   :pending  an alist (NUMBER . TEXT-OR-NIL) of results not yet inserted;
   :inserted non-nil once some text has been inserted;
   :stopped  non-nil once the server has sent recording_stopped;
-  :mode     `plain' or `timestamped'.")
+  :mode     `plain' or `timestamped';
+  :overlay  shows where the text goes, see `whisper-gt--insertion-overlay'.")
+
+(defface whisper-gt-inserting
+  '((t :inherit highlight))
+  "Face of the text a dictation in progress has inserted so far."
+  :group 'whisper-gt)
+
+(defcustom whisper-gt-insertion-indicator " 🎤 "
+  "Text shown where the next dictated text will go, while dictating.
+It is shown in the face `whisper-gt-mode-line-listening', not inserted.
+Nil shows nothing there; the text inserted so far is still shown in the
+face `whisper-gt-inserting'."
+  :type '(choice (string :tag "Text") (const :tag "None" nil))
+  :group 'whisper-gt)
+
+(defun whisper-gt--insertion-overlay (start end)
+  "Return an overlay showing the dictation from START to END, two markers.
+The overlay grows with the text inserted at its end, and ends with
+`whisper-gt-insertion-indicator'.  Remove it with `delete-overlay'."
+  (let ((overlay (make-overlay start end (marker-buffer start) nil t)))
+    (overlay-put overlay 'face 'whisper-gt-inserting)
+    (when whisper-gt-insertion-indicator
+      (overlay-put overlay 'after-string
+                   (propertize whisper-gt-insertion-indicator
+                               'face 'whisper-gt-mode-line-listening)))
+    overlay))
 
 (defun whisper-gt--plist-with (plist &rest pairs)
   "Return a copy of PLIST with the KEY VALUE PAIRS set."
@@ -568,6 +595,7 @@ kill ring instead and say so."
   "End the dictation in progress: stop listening to the server's events."
   (remove-hook 'whisper-gt-event-functions #'whisper-gt--dictation-event)
   (when whisper-gt--dictation
+    (delete-overlay (plist-get whisper-gt--dictation :overlay))
     (set-marker (plist-get whisper-gt--dictation :marker) nil)
     (set-marker (plist-get whisper-gt--dictation :start) nil))
   (setq whisper-gt--dictation nil))
@@ -694,10 +722,13 @@ whichever command started it."
                 (plist-get whisper-gt--listener :name)))
    ((null whisper-gt--dictation)
     (whisper-gt-connect)
-    (setq whisper-gt--dictation
-          (list :id (list 'dictation) :mode mode
-                :start (copy-marker (point) nil) :marker (copy-marker (point) t)
-                :count 0 :next 1 :pending nil :inserted nil :stopped nil))
+    (let ((start (copy-marker (point) nil))
+          (marker (copy-marker (point) t)))
+      (setq whisper-gt--dictation
+            (list :id (list 'dictation) :mode mode
+                  :start start :marker marker
+                  :overlay (whisper-gt--insertion-overlay start marker)
+                  :count 0 :next 1 :pending nil :inserted nil :stopped nil)))
     (add-hook 'whisper-gt-event-functions #'whisper-gt--dictation-event)
     (condition-case err
         (whisper-gt-recording-start (whisper-gt--recording-settings))
@@ -1111,13 +1142,16 @@ Case and punctuation are ignored."
   "Start dictating into the selected window's buffer, at its point."
   (let* ((window (selected-window))
          (buffer (window-buffer window))
-         (point (window-point window)))
+         (point (window-point window))
+         (start (with-current-buffer buffer (copy-marker point nil)))
+         (marker (with-current-buffer buffer (copy-marker point t))))
     (setq whisper-gt--listener
           (whisper-gt--plist-with
            whisper-gt--listener
            :state 'dictating
-           :start (with-current-buffer buffer (copy-marker point nil))
-           :marker (with-current-buffer buffer (copy-marker point t))
+           :start start
+           :marker marker
+           :overlay (whisper-gt--insertion-overlay start marker)
            :last-text nil))
     (force-mode-line-update t)
     (message "Whisper: dictating into %s; say a keyword and %s to stop"
@@ -1127,13 +1161,15 @@ Case and punctuation are ignored."
   "Stop dictating: the inserted text becomes the region, point at its end."
   (let ((start (plist-get whisper-gt--listener :start))
         (end (plist-get whisper-gt--listener :marker)))
+    (delete-overlay (plist-get whisper-gt--listener :overlay))
     (when (plist-get whisper-gt--listener :last-text)
       (whisper-gt--select-inserted start end))
     (set-marker start nil)
     (set-marker end nil)
     (setq whisper-gt--listener
           (whisper-gt--plist-with whisper-gt--listener
-                                  :state 'command :start nil :marker nil :last-text nil))
+                                  :state 'command :start nil :marker nil
+                                  :overlay nil :last-text nil))
     (force-mode-line-update t)
     (message "Whisper: dictation ended")))
 
