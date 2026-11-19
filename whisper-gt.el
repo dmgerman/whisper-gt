@@ -1413,6 +1413,25 @@ See `whisper-gt-command-count'."
   (with-selected-window (selected-window)
     (line-move (- (whisper-gt-command-count payload)) t)))
 
+(defun whisper-gt--scroll (function count)
+  "Call FUNCTION, a scroll command, COUNT times in the selected window.
+At the end or the start of the buffer, say so and stop."
+  (with-selected-window (selected-window)
+    (condition-case err
+        (dotimes (_ count) (funcall function))
+      ((beginning-of-buffer end-of-buffer)
+       (message "Whisper: %s" (error-message-string err))))))
+
+(defun whisper-gt-command-page-down (payload)
+  "Scroll the selected window one screen forward, or as many as the count.
+See `whisper-gt-command-count' for the count in PAYLOAD."
+  (whisper-gt--scroll #'scroll-up-command (whisper-gt-command-count payload)))
+
+(defun whisper-gt-command-page-up (payload)
+  "Scroll the selected window one screen back, or as many as the count.
+See `whisper-gt-command-count' for the count in PAYLOAD."
+  (whisper-gt--scroll #'scroll-down-command (whisper-gt-command-count payload)))
+
 ;;;; Help
 
 (defconst whisper-gt-help-buffer-name "*whisper-help*"

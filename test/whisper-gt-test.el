@@ -1056,6 +1056,25 @@ the transcription processes, whose sentinels are not run."
     (whisper-gt-command-up "twenty")
     (should (= (line-number-at-pos) 1))))
 
+(ert-deftest whisper-gt-test-command-page-down-and-up ()
+  "Each page is one scroll command; the count repeats it."
+  (let ((calls nil))
+    (cl-letf (((symbol-function 'scroll-up-command) (lambda (&rest _) (push 'down calls)))
+              ((symbol-function 'scroll-down-command) (lambda (&rest _) (push 'up calls))))
+      (whisper-gt-command-page-down "")
+      (should (equal calls '(down)))
+      (whisper-gt-command-page-down "two")
+      (should (equal calls '(down down down)))
+      (whisper-gt-command-page-up "")
+      (should (equal (car calls) 'up)))))
+
+(ert-deftest whisper-gt-test-command-page-down-at-the-end ()
+  (whisper-gt-test-with-messages
+    (cl-letf (((symbol-function 'scroll-up-command)
+               (lambda (&rest _) (signal 'end-of-buffer nil))))
+      (whisper-gt-command-page-down "3")
+      (should (string-prefix-p "Whisper: End of buffer" (car messages))))))
+
 ;;;; Help
 
 (defun whisper-gt-test--documented (_payload)
