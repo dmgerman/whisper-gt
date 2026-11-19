@@ -252,6 +252,7 @@ calls its callback."
          (whisper-gt--listener nil)
          (whisper-gt-event-functions '()))
      (cl-letf (((symbol-function 'whisper-gt-connect) #'ignore)
+               ((symbol-function 'whisper-gt-connected-p) (lambda () t))
                ((symbol-function 'whisper-gt-recording-start) #'ignore)
                ((symbol-function 'whisper-gt-recording-stop)
                 (lambda () (setq stops (1+ stops))))
@@ -943,6 +944,70 @@ chunks still transcribing, and the last chunk, are neither inserted nor run."
   (let ((whisper-gt--listener (list :handler #'ignore)))
     (should-error (whisper-gt-listen-stop-dictating) :type 'user-error)))
 
+;;;; Lost connection and reset
+
+(ert-deftest whisper-gt-test-listener-ends-when-the-connection-closes ()
+  "A stopping listener whose connection closes finishes: no
+recording_stopped will come."
+  (whisper-gt-test-with-listener
+    (whisper-gt-listen-commands)
+    (should (eq (plist-get whisper-gt--listener :state) 'stopping))
+    (run-hook-with-args 'whisper-gt-event-functions '(:type "connection_closed"))
+    (should (null whisper-gt--listener))
+    (should (seq-find (lambda (m) (string-search "connection to the recording server closed" m))
+                      messages))))
+
+(ert-deftest whisper-gt-test-dictation-ends-when-the-connection-closes ()
+  "The chunks already announced are still inserted, then the dictation ends."
+  (whisper-gt-test-with-servers
+    (whisper-gt-test-with-messages
+      (with-temp-buffer
+        (whisper-gt-transcribe)
+        (whisper-gt-test--chunk "/c1.wav" t)
+        (run-hook-with-args 'whisper-gt-event-functions '(:type "connection_closed"))
+        (should whisper-gt--dictation)
+        (whisper-gt-test--answer callbacks "/c1.wav" "one")
+        (should (null whisper-gt--dictation))
+        (should (equal (buffer-string) "one"))))))
+
+(ert-deftest whisper-gt-test-stop-without-a-connection ()
+  "Stopping while disconnected ends the listener at once, sending nothing."
+  (whisper-gt-test-with-listener
+    (cl-letf (((symbol-function 'whisper-gt-connected-p) #'ignore))
+      (whisper-gt-listen-commands))
+    (should (= stops 0))
+    (should (null whisper-gt--listener))))
+
+(ert-deftest whisper-gt-test-reset ()
+  "Reset ends the listener, stops the recording, disconnects and stops
+the transcription processes, whose sentinels are not run."
+  (whisper-gt-test-with-listener
+    (let* ((disconnected 0)
+           (process (make-process :name "whisper-gt-transcribe" :command '("sleep" "30")
+                                  :buffer (generate-new-buffer " *whisper-gt-test*")
+                                  :sentinel (lambda (&rest _) (error "Sentinel ran"))))
+           (buffer (process-buffer process)))
+      (cl-letf (((symbol-function 'whisper-gt-disconnect)
+                 (lambda () (setq disconnected (1+ disconnected)))))
+        (whisper-gt-reset))
+      (should (null whisper-gt--listener))
+      (should (null whisper-gt--dictation))
+      (should (= stops 1))
+      (should (= disconnected 1))
+      (should-not (process-live-p process))
+      (should-not (buffer-live-p buffer))
+      (should (equal (car messages) "Whisper: reset")))))
+
+(ert-deftest whisper-gt-test-reset-a-dictation ()
+  (whisper-gt-test-with-servers
+    (whisper-gt-test-with-messages
+      (cl-letf (((symbol-function 'whisper-gt-disconnect) #'ignore))
+        (with-temp-buffer
+          (whisper-gt-transcribe)
+          (whisper-gt-reset)
+          (should (null whisper-gt--dictation))
+          (should (null (whisper-gt-test--insertion-overlays))))))))
+
 ;;;; Help
 
 (defun whisper-gt-test--documented (_payload)
@@ -975,6 +1040,7 @@ to start and stop dictating; it is read-only and q kills it."
               (should (string-search "emacs listen" text))
               (should (string-search "emacs stop" text))
               (should (string-search "emacs help" text))
+              (should (string-search "M-x whisper-gt-reset" text))
               (should (string-search "The command listener is off" text)))
             (should-error (insert "x") :type 'buffer-read-only)
             (should (eq (key-binding "q") #'whisper-gt-help-quit))

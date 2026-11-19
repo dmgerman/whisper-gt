@@ -84,7 +84,9 @@ Each function receives one argument, the event as a plist with
 keyword keys, for example (:type \"chunk_ready\" :chunk_num 1
 :audio_file \"/path\" :is_final nil :peak 0.4 :speech t).  The event
 types are server_ready, status, recording_started, chunk_ready,
-complete_file, recording_stopped, silence_warning and error."
+complete_file, recording_stopped, silence_warning and error, and
+connection_closed, which whisper-gt sends itself when the connection to
+the server closes: the server ends a recording when its client goes."
   :type 'hook
   :group 'whisper-gt)
 
@@ -143,7 +145,9 @@ server does not answer within `whisper-gt-connect-timeout' seconds."
                                     (websocket-frame-text frame)))
                      :on-close (lambda (socket)
                                  (when (eq socket whisper-gt--socket)
-                                   (setq whisper-gt--socket nil))))
+                                   (setq whisper-gt--socket nil)
+                                   (run-hook-with-args 'whisper-gt-event-functions
+                                                       '(:type "connection_closed")))))
                   (error
                    (user-error "Whisper: the recording server at %s does not answer: %s"
                                url (error-message-string err))))))
@@ -697,7 +701,9 @@ the start of the recording, needed only for `timestamped'."
            (if (plist-get event :speech)
                (whisper-gt--chunk-transcribe id number (plist-get d :mode) event)
              (whisper-gt--dictation-result id number nil nil))))
-        ("recording_stopped"
+        ((and type (or "recording_stopped" "connection_closed"))
+         (when (equal type "connection_closed")
+           (message "Whisper: the connection to the recording server closed"))
          (setq whisper-gt--dictation (whisper-gt--plist-with d :stopped t))
          (whisper-gt--dictation-maybe-finish)
          (whisper-gt--dictation-report-remaining))
@@ -739,6 +745,11 @@ whichever command started it."
     (message "Whisper: starting the recording..."))
    ((plist-get whisper-gt--dictation :stopped)
     (message "Whisper: still transcribing the last chunks"))
+   ((not (whisper-gt-connected-p))
+    ;; No server to send recording_stopped: the recording has ended.
+    (setq whisper-gt--dictation (whisper-gt--plist-with whisper-gt--dictation :stopped t))
+    (whisper-gt--dictation-maybe-finish)
+    (whisper-gt--dictation-report-remaining))
    (t
     (whisper-gt-recording-stop)
     (message "Whisper: stopping; the rest is being transcribed"))))
@@ -890,7 +901,9 @@ afterwards when `whisper-gt-command-delete-chunks' is non-nil."
                 id number (plist-get event :audio_file)
                 (eq (plist-get listener :state) 'dictating))
              (whisper-gt--listener-result id number nil))))
-        ("recording_stopped"
+        ((and type (or "recording_stopped" "connection_closed"))
+         (when (equal type "connection_closed")
+           (message "Whisper: the connection to the recording server closed"))
          (setq whisper-gt--listener (whisper-gt--plist-with listener :stopped t))
          (whisper-gt--listener-maybe-finish))
         ("error"
@@ -923,6 +936,11 @@ dictation runs at a time."
       (message "Whisper: %s listening; run the same command again to stop" name))
      ((plist-get whisper-gt--listener :stopping)
       (message "Whisper: the %s is stopping" name))
+     ((not (whisper-gt-connected-p))
+      ;; No server to send recording_stopped: the recording has ended.
+      (setq whisper-gt--listener
+            (whisper-gt--plist-with whisper-gt--listener :stopping t :stopped t))
+      (whisper-gt--listener-maybe-finish))
      (t
       (setq whisper-gt--listener (whisper-gt--plist-with whisper-gt--listener :stopping t))
       (whisper-gt-recording-stop)
@@ -1334,6 +1352,31 @@ neither inserted nor run as commands."
     (whisper-gt--listener-skip-unhandled)
     (whisper-gt--listener-dictation-end)))
 
+;;;###autoload
+(defun whisper-gt-reset ()
+  "End everything whisper-gt is doing and close the connection.
+A dictation or listener in progress ends (text not inserted yet is
+discarded), the recording server is asked to stop recording, the
+connection to it is closed, and the transcription requests in progress
+are stopped.  Use it when whisper-gt is in a state it does not leave."
+  (interactive)
+  (when whisper-gt--dictation
+    (whisper-gt--dictation-finish))
+  (when whisper-gt--listener
+    (whisper-gt--listener-finish))
+  (when (whisper-gt-connected-p)
+    (ignore-errors (whisper-gt-recording-stop)))
+  (whisper-gt-disconnect)
+  (dolist (process (process-list))
+    (when (string-prefix-p "whisper-gt-transcribe" (process-name process))
+      (set-process-sentinel process #'ignore)
+      (delete-process process)
+      (when (buffer-live-p (process-buffer process))
+        (kill-buffer (process-buffer process)))))
+  (setq whisper-gt--command-retry nil)
+  (force-mode-line-update t)
+  (message "Whisper: reset"))
+
 ;;;; Help
 
 (defconst whisper-gt-help-buffer-name "*whisper-help*"
@@ -1424,6 +1467,9 @@ neither inserted nor run as commands."
             "      Start the command listener, or stop it (a dictation in progress"
             "      ends first).  With a prefix argument, warn about everything"
             "      not understood, including speech without a keyword."
+            "  M-x whisper-gt-reset"
+            "      End everything at once (listener, dictation, connection,"
+            "      transcriptions in progress), whatever the state."
             ""
             "Press q to close this buffer."))
      "\n")))

@@ -92,7 +92,10 @@ command's function.
        │      M-x whisper-gt-listen-commands     │ (also from command;
        │                                         ▼  a dictation is ended first)
        └──────────── recording_stopped ─────── stopping    ⟲ anything: dropped
-                     and every chunk handled
+                     and every chunk handled,
+                     or the connection closed
+
+      From any state, M-x whisper-gt-reset changes the state to off at once.
 #+end_example
 
 ⟲: an utterance that does not change the state.
@@ -122,7 +125,14 @@ command's function.
   ends a dictation in progress, changes the state to =stopping= and stops the
   recording.  The listener is =off= once the recording server has
   confirmed and every chunk has been handled; nothing said after the
-  stop runs or is inserted.
+  stop runs or is inserted.  When the connection to the recording
+  server closes, the recording has ended: the listener (or a
+  dictation) finishes once the chunks already announced are handled.
+- *Reset.*  =M-x whisper-gt-reset= ends a dictation or the listener at
+  once (text not inserted yet is discarded), asks the server to stop
+  recording, closes the connection and stops the transcription requests
+  in progress.  It is for a state that whisper-gt does not leave by
+  itself.
 - *Requests.*  In =command= each chunk is sent for plain text with
   =whisper-gt-command-prompt=, the fastest request; in =dictating=, for
   segments, for the layout of dictation.  The request is chosen when
