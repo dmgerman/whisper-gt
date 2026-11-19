@@ -1407,6 +1407,12 @@ See `whisper-gt-command-count'."
   (with-selected-window (selected-window)
     (line-move (whisper-gt-command-count payload) t)))
 
+(defun whisper-gt-command-up (payload)
+  "Move point up one line, or as many as the count in PAYLOAD.
+See `whisper-gt-command-count'."
+  (with-selected-window (selected-window)
+    (line-move (- (whisper-gt-command-count payload)) t)))
+
 ;;;; Help
 
 (defconst whisper-gt-help-buffer-name "*whisper-help*"

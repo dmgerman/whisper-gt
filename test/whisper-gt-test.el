@@ -1045,6 +1045,17 @@ the transcription processes, whose sentinels are not run."
     (whisper-gt-command-down "twenty")
     (should (= (line-number-at-pos) 30))))
 
+(ert-deftest whisper-gt-test-command-up ()
+  (whisper-gt-test-with-lines
+    (goto-char (point-max))
+    (whisper-gt-command-up "")
+    (should (= (line-number-at-pos) 29))
+    (whisper-gt-command-up "to")
+    (should (= (line-number-at-pos) 27))
+    (whisper-gt-command-up "twenty")
+    (whisper-gt-command-up "twenty")
+    (should (= (line-number-at-pos) 1))))
+
 ;;;; Help
 
 (defun whisper-gt-test--documented (_payload)

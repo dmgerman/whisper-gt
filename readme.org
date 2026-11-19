@@ -87,11 +87,12 @@ in digits or a word from "one" to "twenty"; "to" and "too" are 2,
 
 | Function                            | Does                                                        |
 |-------------------------------------+-------------------------------------------------------------|
-| =whisper-gt-command-down=           | moves point down one line, or the count                     |
+| =whisper-gt-command-down=, =-up=    | moves point down or up one line, or the count               |
 
 #+begin_src emacs-lisp
 (setq whisper-gt-commands
-      '((whisper-gt-command-down "down")))
+      '((whisper-gt-command-down "down")
+        (whisper-gt-command-up "up")))
 #+end_src
 
 ** The listener as a state machine
