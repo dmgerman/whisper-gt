@@ -78,6 +78,22 @@ command's function.
         (my-capture "quick to do" "quick todo")))
 #+end_src
 
+** Command functions
+
+whisper-gt provides these functions for =whisper-gt-commands=; each
+takes the payload and acts on the selected window.  A count is a number
+in digits or a word from "one" to "twenty"; "to" and "too" are 2,
+"for" is 4, as Whisper writes them; anything else is 1.
+
+| Function                            | Does                                                        |
+|-------------------------------------+-------------------------------------------------------------|
+| =whisper-gt-command-down=           | moves point down one line, or the count                     |
+
+#+begin_src emacs-lisp
+(setq whisper-gt-commands
+      '((whisper-gt-command-down "down")))
+#+end_src
+
 ** The listener as a state machine
 
 #+begin_example

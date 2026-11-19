@@ -1008,6 +1008,43 @@ the transcription processes, whose sentinels are not run."
           (should (null whisper-gt--dictation))
           (should (null (whisper-gt-test--insertion-overlays))))))))
 
+;;;; Command functions
+
+(ert-deftest whisper-gt-test-command-count ()
+  (should (= (whisper-gt-command-count "") 1))
+  (should (= (whisper-gt-command-count "3") 3))
+  (should (= (whisper-gt-command-count "12.") 12))
+  (should (= (whisper-gt-command-count "Three.") 3))
+  (should (= (whisper-gt-command-count "twenty") 20))
+  (should (= (whisper-gt-command-count "to") 2))
+  (should (= (whisper-gt-command-count "too") 2))
+  (should (= (whisper-gt-command-count "for") 4))
+  (should (= (whisper-gt-command-count "0") 1))
+  (should (= (whisper-gt-command-count "the line") 1)))
+
+(defmacro whisper-gt-test-with-lines (&rest body)
+  "Run BODY in a buffer of 30 numbered lines shown in the selected window."
+  (declare (indent 0) (debug t))
+  `(save-window-excursion
+     (with-temp-buffer
+       (insert (mapconcat #'number-to-string (number-sequence 1 30) "\n"))
+       (goto-char (point-min))
+       (set-window-buffer (selected-window) (current-buffer))
+       (set-window-point (selected-window) (point-min))
+       ,@body)))
+
+(ert-deftest whisper-gt-test-command-down ()
+  (whisper-gt-test-with-lines
+    (whisper-gt-command-down "")
+    (should (= (line-number-at-pos) 2))
+    (whisper-gt-command-down "three")
+    (should (= (line-number-at-pos) 5))
+    (whisper-gt-command-down "10")
+    (should (= (line-number-at-pos) 15))
+    ;; Past the end: stops at the last line, no error.
+    (whisper-gt-command-down "twenty")
+    (should (= (line-number-at-pos) 30))))
+
 ;;;; Help
 
 (defun whisper-gt-test--documented (_payload)

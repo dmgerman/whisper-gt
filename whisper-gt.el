@@ -1377,6 +1377,36 @@ are stopped.  Use it when whisper-gt is in a state it does not leave."
   (force-mode-line-update t)
   (message "Whisper: reset"))
 
+;;;; Command functions
+;; Functions for `whisper-gt-commands'; each takes the payload.  They act
+;; on the selected window, which the command runs in.
+
+(defconst whisper-gt--number-words
+  '(("one" . 1) ("two" . 2) ("three" . 3) ("four" . 4) ("five" . 5)
+    ("six" . 6) ("seven" . 7) ("eight" . 8) ("nine" . 9) ("ten" . 10)
+    ("eleven" . 11) ("twelve" . 12) ("thirteen" . 13) ("fourteen" . 14)
+    ("fifteen" . 15) ("sixteen" . 16) ("seventeen" . 17) ("eighteen" . 18)
+    ("nineteen" . 19) ("twenty" . 20)
+    ;; Words Whisper writes for a number after a command.
+    ("won" . 1) ("to" . 2) ("too" . 2) ("for" . 4) ("ate" . 8))
+  "Words read as a count by `whisper-gt-command-count'.")
+
+(defun whisper-gt-command-count (payload)
+  "Return the count at the start of PAYLOAD, or 1.
+The count is a number in digits or a word of
+`whisper-gt--number-words'; anything else, or nothing, is 1."
+  (let ((word (car (car (whisper-gt--words payload)))))
+    (cond
+     ((null word) 1)
+     ((string-match-p "\\`[0-9]+\\'" word) (max 1 (string-to-number word)))
+     (t (alist-get word whisper-gt--number-words 1 nil #'equal)))))
+
+(defun whisper-gt-command-down (payload)
+  "Move point down one line, or as many as the count in PAYLOAD.
+See `whisper-gt-command-count'."
+  (with-selected-window (selected-window)
+    (line-move (whisper-gt-command-count payload) t)))
+
 ;;;; Help
 
 (defconst whisper-gt-help-buffer-name "*whisper-help*"
