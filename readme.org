@@ -69,7 +69,10 @@ one chunk of the recording server) is transcribed and handled according
 to the listener's state.  A command is KEYWORD COMMAND [PAYLOAD]: a word
 of =whisper-gt-command-keywords= (default "computer"), a phrase of
 =whisper-gt-commands=, and the rest of the utterance, passed to the
-command's function.
+command's function.  Before a command runs (including the listen, stop
+and help phrases), Emacs is brought to the front, so that what the
+command does is visible; =whisper-gt-command-focus-frame= set to =nil=
+turns this off.
 
 #+begin_src emacs-lisp
 (setq whisper-gt-command-keywords '("computer")
@@ -87,15 +90,25 @@ in digits or a word from "one" to "twenty"; "to" and "too" are 2,
 
 | Function                            | Does                                                        |
 |-------------------------------------+-------------------------------------------------------------|
+| =whisper-gt-command-front=          | brings Emacs's most recently selected frame to the front, with focus |
+| =whisper-gt-command-ctrl-c-ctrl-c=  | runs what C-c C-c runs in the selected window's buffer      |
 | =whisper-gt-command-down=, =-up=    | moves point down or up one line, or the count               |
 | =whisper-gt-command-page-down=, =-page-up= | scrolls one screen forward or back, or the count     |
+| =whisper-gt-command-execute=        | runs a function of =whisper-gt-execute-functions= named by the payload |
+
+=whisper-gt-command-execute= turns the payload's words into lower case
+joined by dashes and runs the function of =whisper-gt-execute-functions=
+with the longest name they start with; the rest of the payload, as
+Whisper wrote it, is the function's argument when its entry says it
+takes one.  The default allows only =message=: "computer execute message
+Hello there" calls =(message "Hello there")=.
 
 #+begin_src emacs-lisp
 (setq whisper-gt-commands
       '((whisper-gt-command-down "down")
         (whisper-gt-command-up "up")
         (whisper-gt-command-page-down "page down")
-        (whisper-gt-command-page-up "page up")))
+        (whisper-gt-command-execute "execute")))
 #+end_src
 
 ** The listener as a state machine

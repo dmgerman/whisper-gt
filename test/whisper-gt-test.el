@@ -1010,6 +1010,37 @@ the transcription processes, whose sentinels are not run."
 
 ;;;; Command functions
 
+(ert-deftest whisper-gt-test-command-front ()
+  (let ((focused nil))
+    (cl-letf (((symbol-function 'select-frame-set-input-focus)
+               (lambda (frame &rest _) (push frame focused))))
+      (whisper-gt-command-front "ignored")
+      (should (equal focused (list (selected-frame)))))))
+
+(ert-deftest whisper-gt-test-command-ctrl-c-ctrl-c ()
+  "Runs what C-c C-c runs in the selected window's buffer."
+  (let ((ran nil))
+    (save-window-excursion
+      (with-temp-buffer
+        (set-window-buffer (selected-window) (current-buffer))
+        (let ((map (make-sparse-keymap)))
+          (define-key map (kbd "C-c C-c") (lambda () (interactive) (push (buffer-name) ran)))
+          (use-local-map map))
+        (with-temp-buffer
+          ;; The current buffer is another one, as in a timer.
+          (whisper-gt-command-ctrl-c-ctrl-c ""))
+        (should (equal ran (list (buffer-name))))))))
+
+(ert-deftest whisper-gt-test-command-ctrl-c-ctrl-c-unbound ()
+  (save-window-excursion
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (use-local-map (make-sparse-keymap))
+      (whisper-gt-test-with-messages
+        (cl-letf (((symbol-function 'key-binding) (lambda (&rest _) nil)))
+          (whisper-gt-command-ctrl-c-ctrl-c ""))
+        (should (string-prefix-p "Whisper: C-c C-c runs no command" (car messages)))))))
+
 (ert-deftest whisper-gt-test-command-count ()
   (should (= (whisper-gt-command-count "") 1))
   (should (= (whisper-gt-command-count "3") 3))
@@ -1075,6 +1106,81 @@ the transcription processes, whose sentinels are not run."
       (whisper-gt-command-page-down "3")
       (should (string-prefix-p "Whisper: End of buffer" (car messages))))))
 
+(ert-deftest whisper-gt-test-command-execute ()
+  "The longest whitelisted name runs; the rest keeps Whisper's case."
+  (let* ((ran nil)
+         (whisper-gt-execute-functions
+          (list (cons 'whisper-gt-test-exec-a t)
+                (cons 'whisper-gt-test-exec-a-b t)
+                (cons 'whisper-gt-test-exec-none nil))))
+    (cl-letf (((symbol-function 'whisper-gt-test-exec-a)
+               (lambda (text) (push (list 'a text) ran)))
+              ((symbol-function 'whisper-gt-test-exec-a-b)
+               (lambda (text) (push (list 'a-b text) ran)))
+              ((symbol-function 'whisper-gt-test-exec-none)
+               (lambda () (push 'none ran))))
+      (whisper-gt-command-execute "Whisper GT test, exec a Hello There.")
+      (should (equal (car ran) '(a "Hello There")))
+      (whisper-gt-command-execute "whisper gt test exec a b More text")
+      (should (equal (car ran) '(a-b "More text")))
+      (whisper-gt-command-execute "whisper gt test exec none")
+      (should (equal (car ran) 'none)))))
+
+(ert-deftest whisper-gt-test-command-execute-default-and-refusal ()
+  "By default only message runs; anything else is refused with a message."
+  (should (equal (default-value 'whisper-gt-execute-functions) '((message . t))))
+  (whisper-gt-test-with-messages
+    (let ((whisper-gt-execute-functions '((message . t))))
+      (whisper-gt-command-execute "message Hello World.")
+      (should (equal (car messages) "Hello World"))
+      (whisper-gt-command-execute "delete file foo")
+      (should (string-prefix-p "Whisper: no function to execute in: delete file foo"
+                               (car messages))))))
+
+;;;; Bringing Emacs to the front
+
+(defmacro whisper-gt-test-with-focus (&rest body)
+  "Run BODY with `select-frame-set-input-focus' counting its calls in `focused'."
+  (declare (indent 0) (debug t))
+  `(let ((focused 0))
+     (cl-letf (((symbol-function 'select-frame-set-input-focus)
+                (lambda (&rest _) (setq focused (1+ focused)))))
+       ,@body)))
+
+(ert-deftest whisper-gt-test-command-focus-before-each-command ()
+  "A command, listen and stop bring Emacs to the front; other speech and
+dictated text do not."
+  (whisper-gt-test-with-focus
+    (whisper-gt-test-with-listener
+      (with-temp-buffer
+        (set-window-buffer (selected-window) (current-buffer))
+        (let ((whisper-gt-command-focus-frame t))
+          (whisper-gt-test--chunk "/c1.wav" t)
+          (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, down." nil)
+          (should (= focused 1))
+          (whisper-gt-test--chunk "/c2.wav" t)
+          (funcall (cdr (assoc "/c2.wav" callbacks)) "Not a command." nil)
+          (should (= focused 1))
+          (whisper-gt-test--chunk "/c3.wav" t)
+          (funcall (cdr (assoc "/c3.wav" callbacks)) "Emacs, listen." nil)
+          (should (= focused 2))
+          (whisper-gt-test--chunk "/c4.wav" t)
+          (funcall (cdr (assoc "/c4.wav" callbacks))
+                   (list (whisper-gt-test--seg 0 1 "Some text.")) nil)
+          (should (= focused 2))
+          (whisper-gt-test--chunk "/c5.wav" t)
+          (funcall (cdr (assoc "/c5.wav" callbacks))
+                   (list (whisper-gt-test--seg 0 1 "Emacs, stop.")) nil)
+          (should (= focused 3)))))))
+
+(ert-deftest whisper-gt-test-command-focus-off ()
+  (whisper-gt-test-with-focus
+    (whisper-gt-test-with-commands
+      (let ((whisper-gt-command-focus-frame nil))
+        (whisper-gt-command-dispatch "Computer, down.")
+        (should (equal whisper-gt-test--ran '((next-line ""))))
+        (should (= focused 0))))))
+
 ;;;; Help
 
 (defun whisper-gt-test--documented (_payload)
@@ -1108,6 +1214,7 @@ to start and stop dictating; it is read-only and q kills it."
               (should (string-search "emacs stop" text))
               (should (string-search "emacs help" text))
               (should (string-search "M-x whisper-gt-reset" text))
+              (should (string-search "brought to the front" text))
               (should (string-search "The command listener is off" text)))
             (should-error (insert "x") :type 'buffer-read-only)
             (should (eq (key-binding "q") #'whisper-gt-help-quit))
@@ -1140,7 +1247,7 @@ to start and stop dictating; it is read-only and q kills it."
                    (push function scheduled))))
         (whisper-gt-test--chunk "/c1.wav" t)
         (funcall (cdr (assoc "/c1.wav" callbacks)) "Emacs, help." nil))
-      (should (equal scheduled '(whisper-gt-help)))
+      (should (equal scheduled '(whisper-gt--help-spoken)))
       (should (null whisper-gt-test--ran)))))
 
 ;;;; Mode-line indicator

@@ -1155,10 +1155,28 @@ prompt and be interrupted like any other command."
          (run-at-time 0 nil #'whisper-gt--command-run
                       (plist-get parse :function) payload))))))
 
+(defcustom whisper-gt-command-focus-frame t
+  "Non-nil to bring Emacs to the front before each spoken command runs.
+The most recently selected frame gets the focus, so that the command's
+effect is visible; on macOS Emacs comes in front of the other
+applications.  This applies to the commands of `whisper-gt-commands'
+and to the listen, stop and help phrases, not to speech that is not a
+command or to dictated text."
+  :type 'boolean
+  :group 'whisper-gt)
+
+(defun whisper-gt--command-focus ()
+  "Bring Emacs to the front if `whisper-gt-command-focus-frame' is non-nil."
+  (when whisper-gt-command-focus-frame
+    (select-frame-set-input-focus (selected-frame))))
+
 (defun whisper-gt--command-run (function payload)
-  "Call FUNCTION with PAYLOAD, reporting an error instead of signalling it."
+  "Call FUNCTION with PAYLOAD, reporting an error instead of signalling it.
+Emacs is brought to the front first; see `whisper-gt-command-focus-frame'."
   (condition-case err
-      (funcall function payload)
+      (progn
+        (whisper-gt--command-focus)
+        (funcall function payload))
     (error (message "Whisper: %s failed: %s" function (error-message-string err)))))
 
 (defcustom whisper-gt-listen-phrases '("listen")
@@ -1258,6 +1276,11 @@ pause in the middle of a sentence does not break it."
       (setq whisper-gt--listener
             (whisper-gt--plist-with whisper-gt--listener :last-text text)))))
 
+(defun whisper-gt--help-spoken ()
+  "Show the help for the spoken help phrase, bringing Emacs to the front."
+  (whisper-gt--command-focus)
+  (whisper-gt-help))
+
 (defun whisper-gt--listen-commands-handle (result)
   "Handle RESULT, one utterance, in the command listener's current state."
   (let ((text (plist-get result :text)))
@@ -1265,15 +1288,17 @@ pause in the middle of a sentence does not break it."
       ('stopping nil)
       ('dictating
        (if (whisper-gt--keyword-phrase-p text whisper-gt-stop-phrases)
-           (whisper-gt--listener-dictation-end)
+           (progn (whisper-gt--command-focus)
+                  (whisper-gt--listener-dictation-end))
          (whisper-gt--listener-insert result)))
       (_
        (cond
         ((whisper-gt--keyword-phrase-p text whisper-gt-listen-phrases)
+         (whisper-gt--command-focus)
          (whisper-gt--listener-dictation-begin))
         ((whisper-gt--keyword-phrase-p text whisper-gt-help-phrases)
          ;; From a timer, as commands run: see `whisper-gt-command-dispatch'.
-         (run-at-time 0 nil #'whisper-gt-help))
+         (run-at-time 0 nil #'whisper-gt--help-spoken))
         (t (whisper-gt-command-dispatch text)))))))
 
 ;;;###autoload
@@ -1381,6 +1406,22 @@ are stopped.  Use it when whisper-gt is in a state it does not leave."
 ;; Functions for `whisper-gt-commands'; each takes the payload.  They act
 ;; on the selected window, which the command runs in.
 
+(defun whisper-gt-command-front (_payload)
+  "Bring Emacs's most recently selected frame to the front and focus it.
+On macOS this also brings Emacs in front of the other applications.
+The payload is ignored."
+  (select-frame-set-input-focus (selected-frame)))
+
+(defun whisper-gt-command-ctrl-c-ctrl-c (_payload)
+  "Run the command bound to Control-c Control-c in the selected buffer.
+For example `org-capture-finalize' in a capture buffer.  The payload is
+ignored."
+  (with-selected-window (selected-window)
+    (let ((command (key-binding (kbd "C-c C-c"))))
+      (if (commandp command)
+          (call-interactively command)
+        (message "Whisper: C-c C-c runs no command in %s" (buffer-name))))))
+
 (defconst whisper-gt--number-words
   '(("one" . 1) ("two" . 2) ("three" . 3) ("four" . 4) ("five" . 5)
     ("six" . 6) ("seven" . 7) ("eight" . 8) ("nine" . 9) ("ten" . 10)
@@ -1431,6 +1472,42 @@ See `whisper-gt-command-count' for the count in PAYLOAD."
   "Scroll the selected window one screen back, or as many as the count.
 See `whisper-gt-command-count' for the count in PAYLOAD."
   (whisper-gt--scroll #'scroll-down-command (whisper-gt-command-count payload)))
+
+(defcustom whisper-gt-execute-functions '((message . t))
+  "The functions `whisper-gt-command-execute' may run: (FUNCTION . ARGUMENT).
+ARGUMENT non-nil means FUNCTION is called with the rest of the spoken
+text, a string; nil means it is called with no argument, interactively
+when it is a command."
+  :type '(repeat (cons function (boolean :tag "Takes the rest of the text")))
+  :group 'whisper-gt)
+
+(defun whisper-gt--execute-match (words)
+  "Return (ENTRY . LENGTH) for the longest name WORDS start with, or nil.
+WORDS are normalized words; the name is the first LENGTH of them joined
+by dashes; ENTRY is its element of `whisper-gt-execute-functions'."
+  (seq-some (lambda (length)
+              (let* ((name (string-join (seq-take words length) "-"))
+                     (entry (seq-find (lambda (e) (equal (symbol-name (car e)) name))
+                                      whisper-gt-execute-functions)))
+                (and entry (cons entry length))))
+            (number-sequence (length words) 1 -1)))
+
+(defun whisper-gt-command-execute (payload)
+  "Run the function of `whisper-gt-execute-functions' named in PAYLOAD.
+The words of PAYLOAD, in lower case and joined by dashes, start with the
+function's name (the longest that matches); the rest of PAYLOAD, as
+Whisper wrote it, is its argument when it takes one.  So \"execute
+message Hello there\" calls (message \"Hello there\")."
+  (let* ((words (whisper-gt--words payload))
+         (match (whisper-gt--execute-match (mapcar #'car words))))
+    (if (null match)
+        (message "Whisper: no function to execute in: %s" payload)
+      (let ((function (car (car match)))
+            (rest (whisper-gt--payload (nthcdr (cdr match) words))))
+        (cond
+         ((cdr (car match)) (funcall function rest))
+         ((commandp function) (call-interactively function))
+         (t (funcall function)))))))
 
 ;;;; Help
 
@@ -1488,6 +1565,9 @@ See `whisper-gt-command-count' for the count in PAYLOAD."
                     (whisper-gt--quoted-list whisper-gt-command-keywords))
             "Then the command's phrase, then (for some commands) more text, the"
             "payload.  Case and punctuation do not matter."
+            (if whisper-gt-command-focus-frame
+                "Before a command runs, Emacs is brought to the front."
+              "")
             ""
             "Commands"
             "")
